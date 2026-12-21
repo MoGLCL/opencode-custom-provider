@@ -1,0 +1,37 @@
+#:schema ../node_modules/@opencode/plugin/gui-experimental/plugin.schema.json
+id = "custom-provider"
+name = "Custom Providers"
+version = "2.1.0"
+contract = "1.22"
+entry = "init.js"
+description = "Manage custom AI providers, diff and sync gateway models, tune limits, and unlock reasoning efforts."
+capabilities = ["server-write"]
+license = "MIT"
+
+[[settings_search]]
+id = "providers-list"
+page = "custom-providers"
+title = "Configured Custom Providers"
+description = "Add, edit, test, sync, import, or remove OpenAI-compatible, Responses, Anthropic, and Gemini providers."
+keywords = "custom provider base url api key openai anthropic gemini discovery"
+
+[[settings_search]]
+id = "model-sync"
+page = "custom-providers"
+title = "Gateway Model Sync & Diff"
+description = "Scan custom provider gateways to discover new, removed, or changed models and apply updates selectively."
+keywords = "sync diff new models removed gateway refresh check"
+
+[[settings_search]]
+id = "model-boost"
+page = "custom-providers"
+title = "Built-in & Connected Model Boost"
+description = "Override context limits, output limits, and reasoning efforts (xhigh, max, ultra) on any model."
+keywords = "context output limit xhigh max ultra reasoning effort boost"
+
+[[settings_search]]
+id = "storage"
+page = "custom-providers"
+title = "Configuration Storage"
+description = "Inspect the active opencode.jsonc path synchronized across Desktop, Web, CLI, and TUI."
+keywords = "opencode.jsonc config path"

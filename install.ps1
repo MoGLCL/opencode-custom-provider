@@ -1,6 +1,6 @@
 ﻿<#
 .SYNOPSIS
-  Installs or uninstalls the Custom Provider GUI plugin for OpenCode Desktop & CLI.
+  Installs or uninstalls the Custom Provider plugin (v2.6+ Rune / Psychoscript) for OpenCode Desktop, Web, and CLI.
 
 .EXAMPLE
   .\install.ps1
@@ -51,7 +51,7 @@ function Resolve-OpenCodeConfigDir([string]$ExplicitDir) {
 
 function Find-OpenCodeDesktopExe {
   try {
-    $running = Get-Process -Name "OpenCode" -ErrorAction SilentlyContinue | Select-Object -First 1
+    $running = Get-Process -Name "opencode-desktop", "OpenCode" -ErrorAction SilentlyContinue | Select-Object -First 1
     if ($running -and $running.Path -and (Test-Path -LiteralPath $running.Path)) {
       return $running.Path
     }
@@ -59,9 +59,16 @@ function Find-OpenCodeDesktopExe {
     # Ignore restricted process path inspection
   }
   if ($env:LOCALAPPDATA) {
-    $defaultExe = Join-Path $env:LOCALAPPDATA "Programs\@opencode-aidesktop\OpenCode.exe"
-    if (Test-Path -LiteralPath $defaultExe) {
-      return $defaultExe
+    $candidates = @(
+      (Join-Path $env:LOCALAPPDATA "Programs\ai.opencode.desktop\opencode-desktop.exe"),
+      (Join-Path $env:LOCALAPPDATA "Programs\opencode-desktop\opencode-desktop.exe"),
+      (Join-Path $env:LOCALAPPDATA "Programs\@opencode-aidesktop\OpenCode.exe"),
+      (Join-Path $env:LOCALAPPDATA "Programs\OpenCode\OpenCode.exe")
+    )
+    foreach ($candidate in $candidates) {
+      if (Test-Path -LiteralPath $candidate) {
+        return $candidate
+      }
     }
   }
   return $null
@@ -72,11 +79,11 @@ $PluginsDir = Join-Path $OpenCodeConfigDir "plugins"
 $TargetDir = Join-Path $PluginsDir "custom-provider"
 
 Write-Info ""
-Write-Info "===================================================="
-Write-Info "  OpenCode Custom Provider Plugin Installer"
-Write-Info "===================================================="
-Write-Info "Config dir : $OpenCodeConfigDir"
-Write-Info "Target dir : $TargetDir"
+Write-Info "╔══════════════════════════════════════════════════════╗"
+Write-Info "║   OpenCode Custom Provider Installer (v2.6+ Rune)    ║"
+Write-Info "╚══════════════════════════════════════════════════════╝"
+Write-Info "  Config dir : $OpenCodeConfigDir"
+Write-Info "  Target dir : $TargetDir"
 Write-Info ""
 
 if ($Uninstall) {
@@ -88,7 +95,7 @@ if ($Uninstall) {
     Write-Warn "[INFO] Plugin is not installed at: $TargetDir"
   }
 
-  $runningProcs = Get-Process -Name "OpenCode", "opencode-cli" -ErrorAction SilentlyContinue
+  $runningProcs = Get-Process -Name "opencode-desktop", "OpenCode", "opencode-cli" -ErrorAction SilentlyContinue
   if ($runningProcs) {
     Write-Warn ""
     Write-Warn "OpenCode is currently running. Restart it (Quit from System Tray) to apply removal."
@@ -99,19 +106,30 @@ if ($Uninstall) {
 # Locate source plugin directory (.\plugin or script root)
 $PluginSrcDir = $null
 foreach ($candidate in @((Join-Path $PSScriptRoot "plugin"), $PSScriptRoot)) {
-  if (Test-Path -LiteralPath (Join-Path $candidate "gui-experimental.cjs")) {
+  if (Test-Path -LiteralPath (Join-Path $candidate "gui\plugin.toml")) {
     $PluginSrcDir = $candidate
     break
   }
 }
 
-$RequiredFiles = @("package.json", "index.js", "gui-experimental.cjs")
+$RequiredFiles = @(
+  "package.json",
+  "index.js",
+  "rpc.js",
+  "gui\plugin.toml",
+  "gui\init.js"
+)
+$OptionalFiles = @(
+  "gui\icons\providers.svg"
+)
+
 if (-not $PluginSrcDir) {
-  throw "Could not find plugin files (package.json, index.js, gui-experimental.cjs) next to install.ps1. If you opened a ZIP file without extracting it, extract all files first and try again."
+  throw "Could not find OpenCode v2.6+ plugin files (package.json, index.js, rpc.js, gui\plugin.toml, gui\init.js) next to install.ps1. If you opened a ZIP file without extracting it, extract all files first and try again."
 }
 
-foreach ($file in $RequiredFiles) {
-  $srcFile = Join-Path $PluginSrcDir $file
+Write-Info "[1/3] Validating plugin package..."
+foreach ($rel in $RequiredFiles) {
+  $srcFile = Join-Path $PluginSrcDir $rel
   if (-not (Test-Path -LiteralPath $srcFile)) {
     throw "Required plugin file missing: $srcFile"
   }
@@ -121,14 +139,32 @@ foreach ($file in $RequiredFiles) {
 }
 
 $pkgMeta = Get-Content -LiteralPath (Join-Path $PluginSrcDir "package.json") -Raw -Encoding UTF8 | ConvertFrom-Json
-$pluginVersion = if ($pkgMeta.version) { [string]$pkgMeta.version } else { "1.0.0" }
+$pluginVersion = if ($pkgMeta.version) { [string]$pkgMeta.version } else { "2.1.0" }
 $isUpgrade = Test-Path -LiteralPath $TargetDir
 
 New-Item -ItemType Directory -Path $TargetDir -Force | Out-Null
 
-foreach ($file in $RequiredFiles) {
-  $srcFile = Join-Path $PluginSrcDir $file
-  $dstFile = Join-Path $TargetDir $file
+Write-Info "[2/3] Installing plugin files & cleaning legacy Electron bundle..."
+$staleLegacy = Join-Path $TargetDir "gui-experimental.cjs"
+if (Test-Path -LiteralPath $staleLegacy) {
+  Remove-Item -LiteralPath $staleLegacy -Force -ErrorAction SilentlyContinue
+  Write-Info "      • Removed legacy Electron bundle: gui-experimental.cjs"
+}
+
+$FilesToCopy = @($RequiredFiles)
+foreach ($rel in $OptionalFiles) {
+  if (Test-Path -LiteralPath (Join-Path $PluginSrcDir $rel)) {
+    $FilesToCopy += $rel
+  }
+}
+
+foreach ($rel in $FilesToCopy) {
+  $srcFile = Join-Path $PluginSrcDir $rel
+  $dstFile = Join-Path $TargetDir $rel
+  $dstParent = Split-Path -Parent $dstFile
+  if (-not (Test-Path -LiteralPath $dstParent)) {
+    New-Item -ItemType Directory -Path $dstParent -Force | Out-Null
+  }
   Copy-Item -LiteralPath $srcFile -Destination $dstFile -Force
   try {
     Unblock-File -LiteralPath $dstFile -ErrorAction SilentlyContinue
@@ -137,16 +173,16 @@ foreach ($file in $RequiredFiles) {
   }
 }
 
-# Clean up any accidental non-standard files left inside TargetDir? Keep user edits minimal; just verify required files.
-foreach ($file in $RequiredFiles) {
-  $dstFile = Join-Path $TargetDir $file
-  $srcLen = (Get-Item -LiteralPath (Join-Path $PluginSrcDir $file)).Length
+Write-Info "[3/3] Verifying installation integrity..."
+foreach ($rel in $FilesToCopy) {
+  $dstFile = Join-Path $TargetDir $rel
+  $srcLen = (Get-Item -LiteralPath (Join-Path $PluginSrcDir $rel)).Length
   if (-not (Test-Path -LiteralPath $dstFile)) {
     throw "Verification failed: missing copied file $dstFile"
   }
   $dstLen = (Get-Item -LiteralPath $dstFile).Length
   if ($dstLen -ne $srcLen) {
-    throw "Verification failed: size mismatch for $file (expected $srcLen, got $dstLen)"
+    throw "Verification failed: size mismatch for $rel (expected $srcLen, got $dstLen)"
   }
 }
 
@@ -159,17 +195,17 @@ foreach ($cfgName in @("opencode.jsonc", "opencode.json")) {
   $cfgPath = Join-Path $OpenCodeConfigDir $cfgName
   if (Test-Path -LiteralPath $cfgPath) {
     $rawCfg = Get-Content -LiteralPath $cfgPath -Raw -Encoding UTF8 -ErrorAction SilentlyContinue
-    if ($rawCfg -and ($rawCfg -match '"plugin"\s*:') -and ($rawCfg -match 'custom-provider') -and ($rawCfg -notmatch 'plugins[/\\]+custom-provider')) {
+    if ($rawCfg -and ($rawCfg -match '"plugins?"\s*:') -and ($rawCfg -match 'custom-provider') -and ($rawCfg -notmatch 'plugins[/\\]+custom-provider')) {
       Write-Warn ""
       Write-Warn "[NOTE] Found an explicit custom-provider entry in $cfgPath."
-      Write-Warn "       If the old version still loads, remove the stale path from the `"plugin`" array."
+      Write-Warn "       If the old version still loads, remove the stale path from the `"plugins`" / `"plugin`" array."
     }
     break
   }
 }
 
 $desktopExe = Find-OpenCodeDesktopExe
-$runningOpenCode = Get-Process -Name "OpenCode", "opencode-cli" -ErrorAction SilentlyContinue
+$runningOpenCode = Get-Process -Name "opencode-desktop", "OpenCode", "opencode-cli" -ErrorAction SilentlyContinue
 
 if ($runningOpenCode) {
   $shouldRestart = [bool]$RestartOpenCode
@@ -183,7 +219,7 @@ if ($runningOpenCode) {
 
   if ($shouldRestart) {
     Write-Info "Stopping running OpenCode processes..."
-    Get-Process -Name "OpenCode", "opencode-cli" -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+    Get-Process -Name "opencode-desktop", "OpenCode", "opencode-cli" -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
     Start-Sleep -Milliseconds 1200
     if ($desktopExe -and (Test-Path -LiteralPath $desktopExe)) {
       Write-Info "Starting OpenCode Desktop..."
@@ -200,17 +236,13 @@ if ($runningOpenCode) {
   }
 } else {
   Write-Info ""
-  if ($desktopExe) {
-    Write-Info "Next step: Open OpenCode Desktop -> Settings -> Custom Providers"
-  } else {
-    Write-Info "Next step: Open OpenCode -> Settings -> Custom Providers"
-  }
+  Write-Info "Next step: Open OpenCode Desktop -> approve 'Enable plugin Custom Providers?' -> Settings -> Custom Providers"
 }
 
 Write-Info ""
-Write-Info "Features available after opening OpenCode:"
-Write-Info "  - Settings -> Custom Providers (add, edit, delete, import JSON)"
-Write-Info "  - Auto-discover models via Test & Fetch Models"
-Write-Info "  - Supports OpenAI Chat/Responses, Anthropic Messages, Gemini & custom endpoints"
+Write-Info "Important (OpenCode v2.6+):"
+Write-Info "  - On first launch, approve the permission prompt (capability: server-write)."
+Write-Info "  - Manage or reload anytime in Settings -> Extensions -> Plugins."
+Write-Info "  - Works on OpenCode Desktop (Rune), Web, and remote servers."
 Write-Info ""
 exit 0

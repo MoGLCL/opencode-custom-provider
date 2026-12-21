@@ -1,10 +1,16 @@
 {
   "name": "custom-provider",
-  "version": "1.3.0",
-  "description": "Manage custom OpenAI-compatible and Anthropic-compatible providers and models inside OpenCode Desktop.",
+  "version": "2.1.0",
+  "description": "Manage custom OpenAI-compatible, Responses API, Anthropic-compatible, and Gemini providers, diff/sync gateway models, and boost model limits/efforts inside OpenCode v2.6+.",
   "type": "module",
   "exports": {
     ".": "./index.js",
-    "./gui-experimental": "./gui-experimental.cjs"
-  }
+    "./rpc": "./rpc.js",
+    "./gui-experimental": "./gui/plugin.toml"
+  },
+  "files": [
+    "index.js",
+    "rpc.js",
+    "gui"
+  ]
 }

@@ -1,11 +1,11 @@
 ﻿<#
 .SYNOPSIS
-  Native Dark-Mode WPF GUI Installer & Universal Provider Configurator for OpenCode Custom Provider.
+  Modern Dark-Mode WPF GUI Installer & Universal Provider Configurator for OpenCode Custom Provider (v2.6+ Rune / Psychoscript).
 #>
 [CmdletBinding()]
 param(
   [string]$ConfigDir = "",
-  [ValidateSet("Install", "Uninstall", "Setup")]
+  [ValidateSet("Install", "Uninstall", "Setup", "WhatsNew")]
   [string]$InitialTab = "Install"
 )
 
@@ -51,13 +51,15 @@ function Resolve-OpenCodeConfigDir([string]$ExplicitDir) {
 
 function Find-OpenCodeDesktopExe {
   try {
-    $running = Get-Process -Name "OpenCode" -ErrorAction SilentlyContinue | Select-Object -First 1
+    $running = Get-Process -Name "opencode-desktop", "OpenCode" -ErrorAction SilentlyContinue | Select-Object -First 1
     if ($running -and $running.Path -and (Test-Path -LiteralPath $running.Path)) {
       return $running.Path
     }
   } catch { }
   if ($env:LOCALAPPDATA) {
     $candidates = @(
+      (Join-Path $env:LOCALAPPDATA "Programs\ai.opencode.desktop\opencode-desktop.exe"),
+      (Join-Path $env:LOCALAPPDATA "Programs\opencode-desktop\opencode-desktop.exe"),
       (Join-Path $env:LOCALAPPDATA "Programs\@opencode-aidesktop\OpenCode.exe"),
       (Join-Path $env:LOCALAPPDATA "Programs\OpenCode\OpenCode.exe")
     )
@@ -101,14 +103,53 @@ function Read-VersionFromAsar([string]$AsarPath) {
 
 function Get-OpenCodeVersionInfo([string]$DesktopExe) {
   $verStr = $null
+  $isRune = $false
   if ($DesktopExe) {
-    $asarPath = Join-Path (Split-Path -Parent $DesktopExe) "resources\app.asar"
-    $verStr = Read-VersionFromAsar $asarPath
+    $exeDir = Split-Path -Parent $DesktopExe
+    $cliVerFile = Join-Path $exeDir "opencode-cli.version"
+    if (Test-Path -LiteralPath $cliVerFile) {
+      $isRune = $true
+      try {
+        $rawVer = (Get-Content -LiteralPath $cliVerFile -Raw -Encoding UTF8).Trim()
+        if ($rawVer -match '(\d+\.\d+\.\d+)') { $verStr = $Matches[1] }
+      } catch { }
+    }
     if (-not $verStr) {
+      $cliExe = Join-Path $exeDir "opencode-cli.exe"
+      if (Test-Path -LiteralPath $cliExe) {
+        $isRune = $true
+        try {
+          $out = & $cliExe --version 2>$null
+          if ($out -match '(\d+\.\d+\.\d+)') { $verStr = $Matches[1] }
+        } catch { }
+      }
+    }
+    if (-not $verStr) {
+      $asarPath = Join-Path $exeDir "resources\app.asar"
+      $verStr = Read-VersionFromAsar $asarPath
+    }
+    if (-not $verStr -and -not $isRune) {
       try {
         $fvi = [System.Diagnostics.FileVersionInfo]::GetVersionInfo($DesktopExe)
         if ($fvi.ProductVersion) { $verStr = $fvi.ProductVersion.Trim() }
       } catch { }
+    }
+  }
+  if (-not $verStr -and $env:APPDATA) {
+    $runeRoots = Get-ChildItem -LiteralPath $env:APPDATA -Directory -Filter "rune-opencode*" -ErrorAction SilentlyContinue | Sort-Object LastWriteTime -Descending
+    foreach ($rr in $runeRoots) {
+      $cliRoot = Join-Path $rr.FullName "cli"
+      if (Test-Path -LiteralPath $cliRoot) {
+        $dirs = Get-ChildItem -LiteralPath $cliRoot -Directory -ErrorAction SilentlyContinue | Sort-Object LastWriteTime -Descending
+        foreach ($d in $dirs) {
+          if ($d.Name -match '^(\d+\.\d+\.\d+)') {
+            $verStr = $Matches[1]
+            $isRune = $true
+            break
+          }
+        }
+      }
+      if ($verStr) { break }
     }
   }
   if (-not $verStr -and $env:APPDATA) {
@@ -138,10 +179,12 @@ function Get-OpenCodeVersionInfo([string]$DesktopExe) {
     $parsed = [version]::new([int]$Matches[1], [int]$Matches[2], [int]$Matches[3])
   }
   return [pscustomobject]@{
-    RawVersion = $verStr
-    Parsed     = $parsed
-    DesktopExe = $DesktopExe
-    SupportsGuiPlugin = if ($parsed) { $parsed -ge [version]"2.2.0" } else { $null }
+    RawVersion        = $verStr
+    Parsed            = $parsed
+    DesktopExe        = $DesktopExe
+    IsRune            = $isRune
+    SupportsGuiPlugin = if ($parsed) { $parsed -ge [version]"2.6.0" } else { $null }
+    IsLegacyElectron  = if ($parsed) { $parsed -ge [version]"2.2.0" -and $parsed -lt [version]"2.6.0" } else { $false }
     IsLegacyV1        = if ($parsed) { $parsed.Major -lt 2 } else { $false }
   }
 }
@@ -300,11 +343,16 @@ function Normalize-BaseUrl([string]$RawUrl) {
 
 function Resolve-PluginSourceDir {
   foreach ($cand in @((Join-Path $PSScriptRoot "plugin"), $PSScriptRoot)) {
-    if (Test-Path -LiteralPath (Join-Path $cand "gui-experimental.cjs")) {
+    if (Test-Path -LiteralPath (Join-Path $cand "gui\plugin.toml")) {
       return $cand
     }
   }
   return $null
+}
+
+function Set-Brush($Element, [string]$PropertyName, [string]$HexColor) {
+  $brush = [System.Windows.Media.BrushConverter]::new().ConvertFromString($HexColor)
+  $Element.$PropertyName = $brush
 }
 
 # ---------------------------------------------------------------------------
@@ -314,418 +362,907 @@ function Resolve-PluginSourceDir {
 $ProtocolPresets = @(
   [pscustomobject]@{ Id = "openai-compatible"; Label = "OpenAI Compatible (Chat Completions)"; PkgV2 = "@opencode/ai/providers/openai-compatible"; PkgV1 = "@ai-sdk/openai-compatible" },
   [pscustomobject]@{ Id = "openai-compatible-responses"; Label = "OpenAI Compatible (Responses API)"; PkgV2 = "@opencode/ai/providers/openai-compatible/responses"; PkgV1 = "@ai-sdk/openai-compatible" },
-  [pscustomobject]@{ Id = "anthropic"; Label = "Anthropic Compatible (Messages API)"; PkgV2 = "@opencode/ai/providers/anthropic"; PkgV1 = "@ai-sdk/anthropic" },
+  [pscustomobject]@{ Id = "anthropic-compatible"; Label = "Anthropic Compatible (Messages API)"; PkgV2 = "@opencode/ai/providers/anthropic-compatible"; PkgV1 = "@ai-sdk/anthropic" },
+  [pscustomobject]@{ Id = "anthropic"; Label = "Anthropic Official Format"; PkgV2 = "@opencode/ai/providers/anthropic"; PkgV1 = "@ai-sdk/anthropic" },
   [pscustomobject]@{ Id = "openai"; Label = "OpenAI Official Format"; PkgV2 = "@opencode/ai/providers/openai"; PkgV1 = "@ai-sdk/openai" },
+  [pscustomobject]@{ Id = "openai-chat"; Label = "OpenAI Chat Completions"; PkgV2 = "@opencode/ai/providers/openai/chat"; PkgV1 = "@ai-sdk/openai" },
+  [pscustomobject]@{ Id = "openai-responses"; Label = "OpenAI Responses API"; PkgV2 = "@opencode/ai/providers/openai/responses"; PkgV1 = "@ai-sdk/openai" },
   [pscustomobject]@{ Id = "google"; Label = "Google Gemini Compatible"; PkgV2 = "@opencode/ai/providers/google"; PkgV1 = "@ai-sdk/google" }
 )
 
 # ---------------------------------------------------------------------------
-# WPF XAML Dark UI
+# Modern Frameless Dark-Mode WPF XAML UI
 # ---------------------------------------------------------------------------
 
 [xml]$xaml = @'
 <Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
-        Title="OpenCode Custom Provider - Installer &amp; Configurator"
-        Width="860" Height="700" MinWidth="740" MinHeight="580"
+        Title="OpenCode Custom Provider - Installer"
+        Width="940" Height="740" MinWidth="800" MinHeight="620"
         WindowStartupLocation="CenterScreen"
-        Background="#0D1117" Foreground="#E6EDF3"
+        WindowStyle="None" AllowsTransparency="True" Background="Transparent"
+        ResizeMode="CanResizeWithGrip"
         UseLayoutRounding="True" SnapsToDevicePixels="True"
-        FontFamily="Segoe UI">
+        FontFamily="Segoe UI Variable Display, Segoe UI">
   <Window.Resources>
+    <!-- Slim Modern ScrollBar -->
+    <Style TargetType="ScrollBar">
+      <Setter Property="Width" Value="7"/>
+      <Setter Property="Background" Value="Transparent"/>
+      <Setter Property="Template">
+        <Setter.Value>
+          <ControlTemplate TargetType="ScrollBar">
+            <Grid Background="Transparent" Margin="1,2">
+              <Track x:Name="PART_Track" IsDirectionReversed="True">
+                <Track.Thumb>
+                  <Thumb>
+                    <Thumb.Template>
+                      <ControlTemplate TargetType="Thumb">
+                        <Border Background="#2E3A4D" CornerRadius="3.5" Margin="0,2"/>
+                      </ControlTemplate>
+                    </Thumb.Template>
+                  </Thumb>
+                </Track.Thumb>
+              </Track>
+            </Grid>
+          </ControlTemplate>
+        </Setter.Value>
+      </Setter>
+    </Style>
+
+    <!-- Inputs -->
     <Style TargetType="TextBox">
-      <Setter Property="Background" Value="#161B22"/>
+      <Setter Property="Background" Value="#0B0F17"/>
       <Setter Property="Foreground" Value="#E6EDF3"/>
-      <Setter Property="CaretBrush" Value="#58A6FF"/>
-      <Setter Property="BorderBrush" Value="#30363D"/>
+      <Setter Property="CaretBrush" Value="#60A5FA"/>
+      <Setter Property="BorderBrush" Value="#263244"/>
       <Setter Property="BorderThickness" Value="1"/>
-      <Setter Property="Padding" Value="8,6"/>
+      <Setter Property="Padding" Value="10,7"/>
       <Setter Property="FontSize" Value="12.5"/>
       <Setter Property="VerticalContentAlignment" Value="Center"/>
       <Setter Property="Template">
         <Setter.Value>
           <ControlTemplate TargetType="TextBox">
-            <Border Background="{TemplateBinding Background}" BorderBrush="{TemplateBinding BorderBrush}" BorderThickness="{TemplateBinding BorderThickness}" CornerRadius="6">
-              <ScrollViewer x:Name="PART_ContentHost" Margin="2,0"/>
+            <Border x:Name="bd" Background="{TemplateBinding Background}"
+                    BorderBrush="{TemplateBinding BorderBrush}"
+                    BorderThickness="{TemplateBinding BorderThickness}"
+                    CornerRadius="7">
+              <ScrollViewer x:Name="PART_ContentHost" Margin="0"/>
             </Border>
+            <ControlTemplate.Triggers>
+              <Trigger Property="IsMouseOver" Value="True">
+                <Setter TargetName="bd" Property="BorderBrush" Value="#3B4D67"/>
+              </Trigger>
+              <Trigger Property="IsKeyboardFocused" Value="True">
+                <Setter TargetName="bd" Property="BorderBrush" Value="#3B82F6"/>
+                <Setter TargetName="bd" Property="Background" Value="#0D1320"/>
+              </Trigger>
+            </ControlTemplate.Triggers>
           </ControlTemplate>
         </Setter.Value>
       </Setter>
     </Style>
+
     <Style TargetType="PasswordBox">
-      <Setter Property="Background" Value="#161B22"/>
+      <Setter Property="Background" Value="#0B0F17"/>
       <Setter Property="Foreground" Value="#E6EDF3"/>
-      <Setter Property="CaretBrush" Value="#58A6FF"/>
-      <Setter Property="BorderBrush" Value="#30363D"/>
+      <Setter Property="CaretBrush" Value="#60A5FA"/>
+      <Setter Property="BorderBrush" Value="#263244"/>
       <Setter Property="BorderThickness" Value="1"/>
-      <Setter Property="Padding" Value="8,6"/>
+      <Setter Property="Padding" Value="10,7"/>
       <Setter Property="FontSize" Value="12.5"/>
+      <Setter Property="VerticalContentAlignment" Value="Center"/>
       <Setter Property="Template">
         <Setter.Value>
           <ControlTemplate TargetType="PasswordBox">
-            <Border Background="{TemplateBinding Background}" BorderBrush="{TemplateBinding BorderBrush}" BorderThickness="{TemplateBinding BorderThickness}" CornerRadius="6">
-              <ScrollViewer x:Name="PART_ContentHost" Margin="2,0"/>
+            <Border x:Name="bd" Background="{TemplateBinding Background}"
+                    BorderBrush="{TemplateBinding BorderBrush}"
+                    BorderThickness="{TemplateBinding BorderThickness}"
+                    CornerRadius="7">
+              <ScrollViewer x:Name="PART_ContentHost" Margin="0"/>
             </Border>
+            <ControlTemplate.Triggers>
+              <Trigger Property="IsMouseOver" Value="True">
+                <Setter TargetName="bd" Property="BorderBrush" Value="#3B4D67"/>
+              </Trigger>
+              <Trigger Property="IsKeyboardFocused" Value="True">
+                <Setter TargetName="bd" Property="BorderBrush" Value="#3B82F6"/>
+                <Setter TargetName="bd" Property="Background" Value="#0D1320"/>
+              </Trigger>
+            </ControlTemplate.Triggers>
           </ControlTemplate>
         </Setter.Value>
       </Setter>
     </Style>
-    <Style TargetType="CheckBox">
-      <Setter Property="Foreground" Value="#E6EDF3"/>
-      <Setter Property="FontSize" Value="12"/>
-      <Setter Property="VerticalContentAlignment" Value="Center"/>
-    </Style>
-    <Style TargetType="ComboBox">
-      <Setter Property="Background" Value="#161B22"/>
-      <Setter Property="Foreground" Value="#E6EDF3"/>
-      <Setter Property="BorderBrush" Value="#30363D"/>
-      <Setter Property="BorderThickness" Value="1"/>
-      <Setter Property="Padding" Value="8,5"/>
-      <Setter Property="FontSize" Value="12.5"/>
-    </Style>
+
+    <!-- Custom Dark ComboBox -->
     <Style TargetType="ComboBoxItem">
-      <Setter Property="Background" Value="#161B22"/>
       <Setter Property="Foreground" Value="#E6EDF3"/>
-      <Setter Property="Padding" Value="8,6"/>
-      <Style.Triggers>
-        <Trigger Property="IsHighlighted" Value="True">
-          <Setter Property="Background" Value="#263040"/>
-          <Setter Property="Foreground" Value="#FFFFFF"/>
-        </Trigger>
-      </Style.Triggers>
+      <Setter Property="Background" Value="Transparent"/>
+      <Setter Property="Padding" Value="10,7"/>
+      <Setter Property="Cursor" Value="Hand"/>
+      <Setter Property="Template">
+        <Setter.Value>
+          <ControlTemplate TargetType="ComboBoxItem">
+            <Border x:Name="itemBd" Background="{TemplateBinding Background}" CornerRadius="5" Margin="3,1" Padding="{TemplateBinding Padding}">
+              <ContentPresenter/>
+            </Border>
+            <ControlTemplate.Triggers>
+              <Trigger Property="IsHighlighted" Value="True">
+                <Setter TargetName="itemBd" Property="Background" Value="#1E293B"/>
+              </Trigger>
+              <Trigger Property="IsSelected" Value="True">
+                <Setter TargetName="itemBd" Property="Background" Value="#1D4ED8"/>
+                <Setter Property="Foreground" Value="White"/>
+              </Trigger>
+            </ControlTemplate.Triggers>
+          </ControlTemplate>
+        </Setter.Value>
+      </Setter>
     </Style>
-    <Style x:Key="BtnBase" TargetType="Button">
+
+    <Style TargetType="ComboBox">
       <Setter Property="Foreground" Value="#E6EDF3"/>
-      <Setter Property="Background" Value="#21262D"/>
-      <Setter Property="BorderBrush" Value="#30363D"/>
+      <Setter Property="Background" Value="#0B0F17"/>
+      <Setter Property="BorderBrush" Value="#263244"/>
       <Setter Property="BorderThickness" Value="1"/>
-      <Setter Property="Padding" Value="12,7"/>
+      <Setter Property="FontSize" Value="12.5"/>
+      <Setter Property="Cursor" Value="Hand"/>
+      <Setter Property="Template">
+        <Setter.Value>
+          <ControlTemplate TargetType="ComboBox">
+            <Grid>
+              <ToggleButton Focusable="False" ClickMode="Press"
+                            IsChecked="{Binding IsDropDownOpen, Mode=TwoWay, RelativeSource={RelativeSource TemplatedParent}}">
+                <ToggleButton.Template>
+                  <ControlTemplate TargetType="ToggleButton">
+                    <Border x:Name="cbBd" Background="#0B0F17" BorderBrush="#263244" BorderThickness="1" CornerRadius="7" Padding="10,7">
+                      <Grid>
+                        <Grid.ColumnDefinitions>
+                          <ColumnDefinition Width="*"/>
+                          <ColumnDefinition Width="20"/>
+                        </Grid.ColumnDefinitions>
+                        <Path Grid.Column="1" HorizontalAlignment="Right" VerticalAlignment="Center"
+                              Data="M 0 0 L 4 4 L 8 0" Stroke="#8B9BB4" StrokeThickness="1.6" Fill="Transparent"/>
+                      </Grid>
+                    </Border>
+                    <ControlTemplate.Triggers>
+                      <Trigger Property="IsMouseOver" Value="True">
+                        <Setter TargetName="cbBd" Property="BorderBrush" Value="#3B4D67"/>
+                      </Trigger>
+                      <Trigger Property="IsChecked" Value="True">
+                        <Setter TargetName="cbBd" Property="BorderBrush" Value="#3B82F6"/>
+                      </Trigger>
+                    </ControlTemplate.Triggers>
+                  </ControlTemplate>
+                </ToggleButton.Template>
+              </ToggleButton>
+              <ContentPresenter x:Name="ContentSite" IsHitTestVisible="False"
+                                Content="{TemplateBinding SelectionBoxItem}"
+                                ContentTemplate="{TemplateBinding SelectionBoxItemTemplate}"
+                                Margin="11,0,30,0" VerticalAlignment="Center" HorizontalAlignment="Left"/>
+              <Popup x:Name="Popup" Placement="Bottom" IsOpen="{TemplateBinding IsDropDownOpen}"
+                     AllowsTransparency="True" Focusable="False" PopupAnimation="Fade">
+                <Border Background="#111827" BorderBrush="#2E3B52" BorderThickness="1" CornerRadius="8"
+                        Margin="0,4,0,0" Padding="2" MinWidth="{TemplateBinding ActualWidth}" MaxHeight="260">
+                  <ScrollViewer VerticalScrollBarVisibility="Auto">
+                    <ItemsPresenter/>
+                  </ScrollViewer>
+                </Border>
+              </Popup>
+            </Grid>
+          </ControlTemplate>
+        </Setter.Value>
+      </Setter>
+    </Style>
+
+    <!-- CheckBox -->
+    <Style TargetType="CheckBox">
+      <Setter Property="Foreground" Value="#CBD5E1"/>
+      <Setter Property="FontSize" Value="12.5"/>
+      <Setter Property="Cursor" Value="Hand"/>
+      <Setter Property="Template">
+        <Setter.Value>
+          <ControlTemplate TargetType="CheckBox">
+            <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+              <Border x:Name="chkBox" Width="17" Height="17" CornerRadius="5"
+                      Background="#0B0F17" BorderBrush="#334155" BorderThickness="1.3"
+                      VerticalAlignment="Center" Margin="0,0,8,0">
+                <Path x:Name="chkMark" Data="M 3.5 8.5 L 7 12 L 13 5" Stroke="White" StrokeThickness="2"
+                      StrokeStartLineCap="Round" StrokeEndLineCap="Round" StrokeLineJoin="Round"
+                      Visibility="Collapsed"/>
+              </Border>
+              <ContentPresenter VerticalAlignment="Center"/>
+            </StackPanel>
+            <ControlTemplate.Triggers>
+              <Trigger Property="IsMouseOver" Value="True">
+                <Setter TargetName="chkBox" Property="BorderBrush" Value="#60A5FA"/>
+              </Trigger>
+              <Trigger Property="IsChecked" Value="True">
+                <Setter TargetName="chkBox" Property="Background" Value="#2563EB"/>
+                <Setter TargetName="chkBox" Property="BorderBrush" Value="#3B82F6"/>
+                <Setter TargetName="chkMark" Property="Visibility" Value="Visible"/>
+              </Trigger>
+            </ControlTemplate.Triggers>
+          </ControlTemplate>
+        </Setter.Value>
+      </Setter>
+    </Style>
+
+    <!-- Buttons -->
+    <Style x:Key="BtnBase" TargetType="Button">
+      <Setter Property="Background" Value="#1A2232"/>
+      <Setter Property="Foreground" Value="#E2E8F0"/>
+      <Setter Property="BorderBrush" Value="#2E3B52"/>
+      <Setter Property="BorderThickness" Value="1"/>
+      <Setter Property="Padding" Value="13,7"/>
+      <Setter Property="FontSize" Value="12.5"/>
+      <Setter Property="FontWeight" Value="Medium"/>
+      <Setter Property="Cursor" Value="Hand"/>
+      <Setter Property="Template">
+        <Setter.Value>
+          <ControlTemplate TargetType="Button">
+            <Border x:Name="bd" Background="{TemplateBinding Background}"
+                    BorderBrush="{TemplateBinding BorderBrush}"
+                    BorderThickness="{TemplateBinding BorderThickness}"
+                    CornerRadius="7" Padding="{TemplateBinding Padding}">
+              <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"/>
+            </Border>
+            <ControlTemplate.Triggers>
+              <Trigger Property="IsMouseOver" Value="True">
+                <Setter TargetName="bd" Property="Background" Value="#253046"/>
+                <Setter TargetName="bd" Property="BorderBrush" Value="#475569"/>
+              </Trigger>
+              <Trigger Property="IsPressed" Value="True">
+                <Setter TargetName="bd" Property="Opacity" Value="0.88"/>
+              </Trigger>
+              <Trigger Property="IsEnabled" Value="False">
+                <Setter Property="Opacity" Value="0.45"/>
+              </Trigger>
+            </ControlTemplate.Triggers>
+          </ControlTemplate>
+        </Setter.Value>
+      </Setter>
+    </Style>
+
+    <Style x:Key="BtnPrimary" TargetType="Button" BasedOn="{StaticResource BtnBase}">
+      <Setter Property="Background">
+        <Setter.Value>
+          <LinearGradientBrush StartPoint="0,0" EndPoint="1,1">
+            <GradientStop Color="#22C55E" Offset="0"/>
+            <GradientStop Color="#16A34A" Offset="1"/>
+          </LinearGradientBrush>
+        </Setter.Value>
+      </Setter>
+      <Setter Property="BorderBrush" Value="#4ADE80"/>
+      <Setter Property="Foreground" Value="#FFFFFF"/>
+      <Setter Property="FontWeight" Value="SemiBold"/>
+      <Setter Property="Template">
+        <Setter.Value>
+          <ControlTemplate TargetType="Button">
+            <Border x:Name="bd" Background="{TemplateBinding Background}"
+                    BorderBrush="{TemplateBinding BorderBrush}" BorderThickness="0.8"
+                    CornerRadius="8" Padding="{TemplateBinding Padding}">
+              <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"/>
+            </Border>
+            <ControlTemplate.Triggers>
+              <Trigger Property="IsMouseOver" Value="True">
+                <Setter TargetName="bd" Property="Opacity" Value="0.93"/>
+              </Trigger>
+              <Trigger Property="IsPressed" Value="True">
+                <Setter TargetName="bd" Property="Opacity" Value="0.82"/>
+              </Trigger>
+            </ControlTemplate.Triggers>
+          </ControlTemplate>
+        </Setter.Value>
+      </Setter>
+    </Style>
+
+    <Style x:Key="BtnAccent" TargetType="Button" BasedOn="{StaticResource BtnBase}">
+      <Setter Property="Background">
+        <Setter.Value>
+          <LinearGradientBrush StartPoint="0,0" EndPoint="1,1">
+            <GradientStop Color="#2563EB" Offset="0"/>
+            <GradientStop Color="#1D4ED8" Offset="1"/>
+          </LinearGradientBrush>
+        </Setter.Value>
+      </Setter>
+      <Setter Property="BorderBrush" Value="#60A5FA"/>
+      <Setter Property="Foreground" Value="White"/>
+      <Setter Property="FontWeight" Value="SemiBold"/>
+      <Setter Property="Template">
+        <Setter.Value>
+          <ControlTemplate TargetType="Button">
+            <Border x:Name="bd" Background="{TemplateBinding Background}"
+                    BorderBrush="{TemplateBinding BorderBrush}" BorderThickness="0.8"
+                    CornerRadius="7" Padding="{TemplateBinding Padding}">
+              <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"/>
+            </Border>
+            <ControlTemplate.Triggers>
+              <Trigger Property="IsMouseOver" Value="True">
+                <Setter TargetName="bd" Property="Opacity" Value="0.92"/>
+              </Trigger>
+            </ControlTemplate.Triggers>
+          </ControlTemplate>
+        </Setter.Value>
+      </Setter>
+    </Style>
+
+    <Style x:Key="BtnDanger" TargetType="Button" BasedOn="{StaticResource BtnBase}">
+      <Setter Property="Background" Value="#261318"/>
+      <Setter Property="BorderBrush" Value="#7F1D1D"/>
+      <Setter Property="Foreground" Value="#FCA5A5"/>
+      <Setter Property="Template">
+        <Setter.Value>
+          <ControlTemplate TargetType="Button">
+            <Border x:Name="bd" Background="{TemplateBinding Background}"
+                    BorderBrush="{TemplateBinding BorderBrush}" BorderThickness="1"
+                    CornerRadius="7" Padding="{TemplateBinding Padding}">
+              <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"/>
+            </Border>
+            <ControlTemplate.Triggers>
+              <Trigger Property="IsMouseOver" Value="True">
+                <Setter TargetName="bd" Property="Background" Value="#3F151D"/>
+                <Setter TargetName="bd" Property="BorderBrush" Value="#EF4444"/>
+              </Trigger>
+            </ControlTemplate.Triggers>
+          </ControlTemplate>
+        </Setter.Value>
+      </Setter>
+    </Style>
+
+    <Style x:Key="BtnChip" TargetType="Button" BasedOn="{StaticResource BtnBase}">
+      <Setter Property="Padding" Value="9,3.5"/>
+      <Setter Property="FontSize" Value="11"/>
+      <Setter Property="Background" Value="#141C2B"/>
+      <Setter Property="BorderBrush" Value="#283549"/>
+    </Style>
+
+    <Style x:Key="BtnNav" TargetType="Button">
+      <Setter Property="Background" Value="Transparent"/>
+      <Setter Property="Foreground" Value="#94A3B8"/>
+      <Setter Property="Padding" Value="16,8"/>
       <Setter Property="FontSize" Value="12.5"/>
       <Setter Property="FontWeight" Value="SemiBold"/>
       <Setter Property="Cursor" Value="Hand"/>
       <Setter Property="Template">
         <Setter.Value>
           <ControlTemplate TargetType="Button">
-            <Border x:Name="bd" Background="{TemplateBinding Background}" BorderBrush="{TemplateBinding BorderBrush}" BorderThickness="{TemplateBinding BorderThickness}" CornerRadius="6" Padding="{TemplateBinding Padding}">
+            <Border x:Name="navBd" Background="{TemplateBinding Background}" CornerRadius="8" Padding="{TemplateBinding Padding}">
               <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"/>
             </Border>
             <ControlTemplate.Triggers>
               <Trigger Property="IsMouseOver" Value="True">
-                <Setter TargetName="bd" Property="Opacity" Value="0.88"/>
-              </Trigger>
-              <Trigger Property="IsEnabled" Value="False">
-                <Setter TargetName="bd" Property="Opacity" Value="0.45"/>
+                <Setter TargetName="navBd" Property="Background" Value="#1A2333"/>
+                <Setter Property="Foreground" Value="#F1F5F9"/>
               </Trigger>
             </ControlTemplate.Triggers>
           </ControlTemplate>
         </Setter.Value>
       </Setter>
     </Style>
-    <Style x:Key="BtnPrimary" BasedOn="{StaticResource BtnBase}" TargetType="Button">
-      <Setter Property="Background" Value="#238636"/>
-      <Setter Property="BorderBrush" Value="#2EA043"/>
-      <Setter Property="Foreground" Value="#FFFFFF"/>
-    </Style>
-    <Style x:Key="BtnBlue" BasedOn="{StaticResource BtnBase}" TargetType="Button">
-      <Setter Property="Background" Value="#1F6FEB"/>
-      <Setter Property="BorderBrush" Value="#388BFD"/>
-      <Setter Property="Foreground" Value="#FFFFFF"/>
-    </Style>
-    <Style x:Key="BtnDanger" BasedOn="{StaticResource BtnBase}" TargetType="Button">
-      <Setter Property="Background" Value="#301A1D"/>
-      <Setter Property="BorderBrush" Value="#F85149"/>
-      <Setter Property="Foreground" Value="#FF7B72"/>
-    </Style>
-    <Style x:Key="BtnChip" BasedOn="{StaticResource BtnBase}" TargetType="Button">
-      <Setter Property="Padding" Value="8,4"/>
-      <Setter Property="FontSize" Value="11"/>
-      <Setter Property="FontWeight" Value="Normal"/>
-    </Style>
-    <Style TargetType="TabItem">
-      <Setter Property="Foreground" Value="#8B949E"/>
+
+    <Style x:Key="BtnWinCtrl" TargetType="Button">
+      <Setter Property="Background" Value="Transparent"/>
+      <Setter Property="Foreground" Value="#94A3B8"/>
+      <Setter Property="Width" Value="38"/>
+      <Setter Property="Height" Value="30"/>
       <Setter Property="FontSize" Value="13"/>
-      <Setter Property="FontWeight" Value="SemiBold"/>
+      <Setter Property="Cursor" Value="Hand"/>
       <Setter Property="Template">
         <Setter.Value>
-          <ControlTemplate TargetType="TabItem">
-            <Border x:Name="tabBd" Background="#161B22" BorderBrush="#30363D" BorderThickness="1,1,1,0" CornerRadius="6,6,0,0" Padding="14,8" Margin="0,0,6,0" Cursor="Hand">
-              <ContentPresenter ContentSource="Header"/>
+          <ControlTemplate TargetType="Button">
+            <Border x:Name="ctrlBd" Background="{TemplateBinding Background}" CornerRadius="6">
+              <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"/>
             </Border>
             <ControlTemplate.Triggers>
-              <Trigger Property="IsSelected" Value="True">
-                <Setter TargetName="tabBd" Property="Background" Value="#1F2937"/>
-                <Setter TargetName="tabBd" Property="BorderBrush" Value="#388BFD"/>
-                <Setter Property="Foreground" Value="#FFFFFF"/>
+              <Trigger Property="IsMouseOver" Value="True">
+                <Setter TargetName="ctrlBd" Property="Background" Value="#1E293B"/>
+                <Setter Property="Foreground" Value="#F8FAFC"/>
               </Trigger>
             </ControlTemplate.Triggers>
+          </ControlTemplate>
+        </Setter.Value>
+      </Setter>
+    </Style>
+
+    <Style x:Key="BtnWinClose" TargetType="Button" BasedOn="{StaticResource BtnWinCtrl}">
+      <Setter Property="Template">
+        <Setter.Value>
+          <ControlTemplate TargetType="Button">
+            <Border x:Name="ctrlBd" Background="Transparent" CornerRadius="6">
+              <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"/>
+            </Border>
+            <ControlTemplate.Triggers>
+              <Trigger Property="IsMouseOver" Value="True">
+                <Setter TargetName="ctrlBd" Property="Background" Value="#DC2626"/>
+                <Setter Property="Foreground" Value="White"/>
+              </Trigger>
+            </ControlTemplate.Triggers>
+          </ControlTemplate>
+        </Setter.Value>
+      </Setter>
+    </Style>
+
+    <Style TargetType="ProgressBar">
+      <Setter Property="Height" Value="7"/>
+      <Setter Property="Background" Value="#172030"/>
+      <Setter Property="Foreground" Value="#22C55E"/>
+      <Setter Property="Template">
+        <Setter.Value>
+          <ControlTemplate TargetType="ProgressBar">
+            <Grid>
+              <Border Background="{TemplateBinding Background}" CornerRadius="3.5"/>
+              <Border x:Name="PART_Track" CornerRadius="3.5" ClipToBounds="True">
+                <Border x:Name="PART_Indicator" HorizontalAlignment="Left" CornerRadius="3.5">
+                  <Border.Background>
+                    <LinearGradientBrush StartPoint="0,0" EndPoint="1,0">
+                      <GradientStop Color="#3B82F6" Offset="0"/>
+                      <GradientStop Color="#22C55E" Offset="1"/>
+                    </LinearGradientBrush>
+                  </Border.Background>
+                </Border>
+              </Border>
+            </Grid>
           </ControlTemplate>
         </Setter.Value>
       </Setter>
     </Style>
   </Window.Resources>
 
-  <Grid Margin="16">
-    <Grid.RowDefinitions>
-      <RowDefinition Height="Auto"/>
-      <RowDefinition Height="Auto"/>
-      <RowDefinition Height="*"/>
-    </Grid.RowDefinitions>
+  <!-- Outer Shadow Margin -->
+  <Grid Margin="14">
+    <Border CornerRadius="15" BorderBrush="#263244" BorderThickness="1">
+      <Border.Background>
+        <LinearGradientBrush StartPoint="0,0" EndPoint="0.4,1">
+          <GradientStop Color="#0D1320" Offset="0"/>
+          <GradientStop Color="#090D16" Offset="1"/>
+        </LinearGradientBrush>
+      </Border.Background>
+      <Border.Effect>
+        <DropShadowEffect BlurRadius="22" ShadowDepth="6" Opacity="0.6" Color="#000000"/>
+      </Border.Effect>
 
-    <!-- Header -->
-    <Border Grid.Row="0" Background="#161B22" BorderBrush="#30363D" BorderThickness="1" CornerRadius="8" Padding="14,12" Margin="0,0,0,10">
       <Grid>
-        <Grid.ColumnDefinitions>
-          <ColumnDefinition Width="*"/>
-          <ColumnDefinition Width="Auto"/>
-        </Grid.ColumnDefinitions>
-        <StackPanel Grid.Column="0">
-          <TextBlock Text="OpenCode Custom Provider - Installer &amp; Manager" FontSize="17" FontWeight="Bold" Foreground="#F0F6FC"/>
-          <TextBlock x:Name="TxtSubHeader" Text="Scanning local OpenCode installation..." FontSize="12" Foreground="#8B949E" Margin="0,3,0,0"/>
-        </StackPanel>
-        <StackPanel Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Center">
-          <Border x:Name="BadgePluginVer" Background="#21262D" BorderBrush="#30363D" BorderThickness="1" CornerRadius="5" Padding="9,4" Margin="0,0,8,0">
-            <TextBlock x:Name="TxtPluginVerBadge" Text="Plugin v1.0.0" FontSize="11.5" Foreground="#79C0FF"/>
+        <Grid.RowDefinitions>
+          <RowDefinition Height="Auto"/>
+          <RowDefinition Height="Auto"/>
+          <RowDefinition Height="Auto"/>
+          <RowDefinition Height="*"/>
+          <RowDefinition Height="Auto"/>
+        </Grid.RowDefinitions>
+
+        <!-- Custom Draggable Titlebar -->
+        <Border x:Name="TitleBar" Grid.Row="0" Background="#0F172A" CornerRadius="14,14,0,0"
+                BorderBrush="#1E293B" BorderThickness="0,0,0,1" Padding="18,12">
+          <Grid>
+            <Grid.ColumnDefinitions>
+              <ColumnDefinition Width="Auto"/>
+              <ColumnDefinition Width="*"/>
+              <ColumnDefinition Width="Auto"/>
+            </Grid.ColumnDefinitions>
+
+            <!-- Brand Mark -->
+            <Border Grid.Column="0" Width="36" Height="36" CornerRadius="10" Margin="0,0,12,0">
+              <Border.Background>
+                <LinearGradientBrush StartPoint="0,0" EndPoint="1,1">
+                  <GradientStop Color="#3B82F6" Offset="0"/>
+                  <GradientStop Color="#10B981" Offset="1"/>
+                </LinearGradientBrush>
+              </Border.Background>
+              <Path Data="M 12 4 L 12 9 M 12 19 L 12 24 M 6 10 C 6 8.3 7.3 7 9 7 L 15 7 C 16.7 7 18 8.3 18 10 L 18 15 C 18 17.8 15.8 20 13 20 L 11 20 C 8.2 20 6 17.8 6 15 Z"
+                    Stroke="White" StrokeThickness="2" StrokeStartLineCap="Round" StrokeEndLineCap="Round"
+                    HorizontalAlignment="Center" VerticalAlignment="Center" Width="22" Height="22" Stretch="Uniform"/>
+            </Border>
+
+            <StackPanel Grid.Column="1" VerticalAlignment="Center">
+              <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                <TextBlock Text="OpenCode Custom Provider" FontSize="16" FontWeight="Bold" Foreground="#F8FAFC"/>
+                <Border Background="#172554" BorderBrush="#2563EB" BorderThickness="1" CornerRadius="10" Padding="8,1.5" Margin="10,0,0,0" VerticalAlignment="Center">
+                  <TextBlock x:Name="TxtPluginVerBadge" Text="v2.1.0" FontSize="11" FontWeight="SemiBold" Foreground="#93C5FD"/>
+                </Border>
+                <Border Background="#0C2920" BorderBrush="#16A34A" BorderThickness="1" CornerRadius="10" Padding="8,1.5" Margin="6,0,0,0" VerticalAlignment="Center">
+                  <TextBlock Text="Rune · Contract 1.22" FontSize="10.5" FontWeight="SemiBold" Foreground="#86EFAC"/>
+                </Border>
+              </StackPanel>
+              <TextBlock Text="Modern installer, gateway model sync &amp; universal config studio" FontSize="11.5" Foreground="#64748B" Margin="0,1,0,0"/>
+            </StackPanel>
+
+            <StackPanel Grid.Column="2" Orientation="Horizontal" VerticalAlignment="Center">
+              <Button x:Name="BtnRefreshEnv" Style="{StaticResource BtnBase}" Content="Refresh" Padding="11,5" FontSize="11.5" Margin="0,0,8,0"/>
+              <Button x:Name="BtnWinMin" Style="{StaticResource BtnWinCtrl}" Content="&#x2013;" ToolTip="Minimize"/>
+              <Button x:Name="BtnWinClose" Style="{StaticResource BtnWinClose}" Content="&#x2715;" ToolTip="Close" Margin="2,0,0,0"/>
+            </StackPanel>
+          </Grid>
+        </Border>
+
+        <!-- 3 Live Environment Status Cards -->
+        <Grid Grid.Row="1" Margin="18,14,18,10">
+          <Grid.ColumnDefinitions>
+            <ColumnDefinition Width="*"/>
+            <ColumnDefinition Width="10"/>
+            <ColumnDefinition Width="*"/>
+            <ColumnDefinition Width="10"/>
+            <ColumnDefinition Width="*"/>
+          </Grid.ColumnDefinitions>
+
+          <Border Grid.Column="0" Background="#111827" BorderBrush="#1F2B3E" BorderThickness="1" CornerRadius="10" Padding="12,10">
+            <StackPanel>
+              <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                <Ellipse x:Name="DotOpenCode" Width="8" Height="8" Fill="#3B82F6" Margin="0,0,7,0"/>
+                <TextBlock Text="OPENCODE HOST" FontSize="10" FontWeight="Bold" Foreground="#64748B"/>
+              </StackPanel>
+              <TextBlock x:Name="TxtCardOpenCode" Text="Detecting..." FontSize="13.5" FontWeight="SemiBold" Foreground="#F1F5F9" Margin="0,4,0,0"/>
+              <TextBlock x:Name="TxtCardOpenCodeSub" Text="Checking version..." FontSize="11" Foreground="#8B9BB4" Margin="0,1,0,0" TextTrimming="CharacterEllipsis"/>
+            </StackPanel>
           </Border>
-          <Button x:Name="BtnRefreshEnv" Style="{StaticResource BtnBase}" Content="Refresh" Padding="10,5"/>
-        </StackPanel>
-      </Grid>
-    </Border>
 
-    <!-- Version & Compatibility Banner -->
-    <Border x:Name="CompatBanner" Grid.Row="1" Background="#141C24" BorderBrush="#388BFD" BorderThickness="1" CornerRadius="8" Padding="12,9" Margin="0,0,0,10">
-      <TextBlock x:Name="TxtCompatBanner" TextWrapping="Wrap" FontSize="12.5" Foreground="#C9D1D9" Text="Checking OpenCode version..."/>
-    </Border>
+          <Border Grid.Column="2" Background="#111827" BorderBrush="#1F2B3E" BorderThickness="1" CornerRadius="10" Padding="12,10">
+            <StackPanel>
+              <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                <Ellipse x:Name="DotPlugin" Width="8" Height="8" Fill="#64748B" Margin="0,0,7,0"/>
+                <TextBlock Text="PLUGIN STATUS" FontSize="10" FontWeight="Bold" Foreground="#64748B"/>
+              </StackPanel>
+              <TextBlock x:Name="TxtCardPlugin" Text="Not Installed" FontSize="13.5" FontWeight="SemiBold" Foreground="#F1F5F9" Margin="0,4,0,0"/>
+              <TextBlock x:Name="TxtCardPluginSub" Text="Ready to install" FontSize="11" Foreground="#8B9BB4" Margin="0,1,0,0" TextTrimming="CharacterEllipsis"/>
+            </StackPanel>
+          </Border>
 
-    <!-- Main Tabs -->
-    <TabControl x:Name="MainTabs" Grid.Row="2" Background="#0D1117" BorderBrush="#30363D" BorderThickness="0,1,0,0">
+          <Border Grid.Column="4" Background="#111827" BorderBrush="#1F2B3E" BorderThickness="1" CornerRadius="10" Padding="12,10">
+            <StackPanel>
+              <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                <Ellipse x:Name="DotProcess" Width="8" Height="8" Fill="#64748B" Margin="0,0,7,0"/>
+                <TextBlock Text="RUNTIME PROCESS" FontSize="10" FontWeight="Bold" Foreground="#64748B"/>
+              </StackPanel>
+              <TextBlock x:Name="TxtCardProcess" Text="Checking..." FontSize="13.5" FontWeight="SemiBold" Foreground="#F1F5F9" Margin="0,4,0,0"/>
+              <TextBlock x:Name="TxtCardProcessSub" Text="opencode-desktop / cli" FontSize="11" Foreground="#8B9BB4" Margin="0,1,0,0"/>
+            </StackPanel>
+          </Border>
+        </Grid>
 
-      <!-- TAB 1: PLUGIN INSTALLER -->
-      <TabItem x:Name="TabInstaller" Header="1. Install Desktop Plugin (v2.2+)">
-        <ScrollViewer VerticalScrollBarVisibility="Auto" Padding="0,12,0,0">
-          <StackPanel>
-            <Border Background="#161B22" BorderBrush="#30363D" BorderThickness="1" CornerRadius="8" Padding="14" Margin="0,0,0,12">
-              <StackPanel>
-                <TextBlock Text="Target OpenCode Configuration Folder" FontSize="13" FontWeight="SemiBold" Foreground="#F0F6FC" Margin="0,0,0,6"/>
-                <Grid Margin="0,0,0,8">
+        <!-- Segmented Pill Navigation + Compat Banner -->
+        <Grid Grid.Row="2" Margin="18,0,18,12">
+          <Grid.ColumnDefinitions>
+            <ColumnDefinition Width="Auto"/>
+            <ColumnDefinition Width="12"/>
+            <ColumnDefinition Width="*"/>
+          </Grid.ColumnDefinitions>
+
+          <Border Grid.Column="0" Background="#0F172A" BorderBrush="#1F2B3E" BorderThickness="1" CornerRadius="10" Padding="4">
+            <StackPanel Orientation="Horizontal">
+              <Button x:Name="NavInstall" Style="{StaticResource BtnNav}" Content="1. Install Plugin"/>
+              <Button x:Name="NavSetup" Style="{StaticResource BtnNav}" Content="2. Direct Setup" Margin="3,0,0,0"/>
+              <Button x:Name="NavWhatsNew" Style="{StaticResource BtnNav}" Content="3. What's New" Margin="3,0,0,0"/>
+            </StackPanel>
+          </Border>
+
+          <Border x:Name="CompatBanner" Grid.Column="2" Background="#0F1C2E" BorderBrush="#2563EB" BorderThickness="1" CornerRadius="10" Padding="12,7" VerticalAlignment="Stretch">
+            <TextBlock x:Name="TxtCompatBanner" TextWrapping="Wrap" FontSize="11.5" Foreground="#BFDBFE" VerticalAlignment="Center" Text="Checking OpenCode compatibility..."/>
+          </Border>
+        </Grid>
+
+        <!-- Main View Content -->
+        <Grid Grid.Row="3" Margin="18,0,18,0">
+
+          <!-- VIEW 1: INSTALL PLUGIN -->
+          <ScrollViewer x:Name="PanelInstall" VerticalScrollBarVisibility="Auto" Visibility="Visible">
+            <StackPanel Margin="0,0,4,12">
+              <!-- Destination Card -->
+              <Border Background="#111827" BorderBrush="#1F2B3E" BorderThickness="1" CornerRadius="12" Padding="16" Margin="0,0,0,12">
+                <StackPanel>
+                  <TextBlock Text="Install Location" FontSize="13.5" FontWeight="SemiBold" Foreground="#F1F5F9" Margin="0,0,0,8"/>
+                  <Grid Margin="0,0,0,8">
+                    <Grid.ColumnDefinitions>
+                      <ColumnDefinition Width="*"/>
+                      <ColumnDefinition Width="Auto"/>
+                      <ColumnDefinition Width="Auto"/>
+                    </Grid.ColumnDefinitions>
+                    <TextBox x:Name="TxtConfigDir" Grid.Column="0" FontFamily="Consolas" Margin="0,0,8,0"/>
+                    <Button x:Name="BtnBrowseConfig" Grid.Column="1" Style="{StaticResource BtnBase}" Content="Browse..." Margin="0,0,8,0"/>
+                    <Button x:Name="BtnOpenPluginsFolder" Grid.Column="2" Style="{StaticResource BtnBase}" Content="Open Folder"/>
+                  </Grid>
+                  <Border Background="#090E18" BorderBrush="#1E293B" BorderThickness="1" CornerRadius="7" Padding="10,6" Margin="0,0,0,10">
+                    <TextBlock x:Name="TxtPluginDestPreview" FontSize="11.5" Foreground="#93C5FD" FontFamily="Consolas" TextTrimming="CharacterEllipsis"/>
+                  </Border>
+                  <CheckBox x:Name="ChkAutoRestart" IsChecked="True"
+                            Content="Automatically restart OpenCode Desktop if running so changes apply immediately"/>
+                </StackPanel>
+              </Border>
+
+              <!-- Visual 3-Step Install Checklist + Progress -->
+              <Border Background="#111827" BorderBrush="#1F2B3E" BorderThickness="1" CornerRadius="12" Padding="16" Margin="0,0,0,12">
+                <StackPanel>
+                  <Grid Margin="0,0,0,10">
+                    <Grid.ColumnDefinitions>
+                      <ColumnDefinition Width="*"/>
+                      <ColumnDefinition Width="Auto"/>
+                    </Grid.ColumnDefinitions>
+                    <TextBlock Text="Installation Checklist" FontSize="13.5" FontWeight="SemiBold" Foreground="#F1F5F9"/>
+                    <TextBlock x:Name="TxtProgressStep" Grid.Column="1" Text="Ready to install" FontSize="11.5" FontWeight="SemiBold" Foreground="#60A5FA"/>
+                  </Grid>
+                  <ProgressBar x:Name="InstallProgress" Minimum="0" Maximum="100" Value="0" Margin="0,0,0,14"/>
+
+                  <Grid Margin="0,0,0,8">
+                    <Grid.ColumnDefinitions>
+                      <ColumnDefinition Width="26"/>
+                      <ColumnDefinition Width="*"/>
+                    </Grid.ColumnDefinitions>
+                    <Border x:Name="Step1Badge" Width="20" Height="20" CornerRadius="10" Background="#1E293B" BorderBrush="#334155" BorderThickness="1" HorizontalAlignment="Left">
+                      <TextBlock x:Name="Step1Icon" Text="1" FontSize="10.5" FontWeight="Bold" Foreground="#94A3B8" HorizontalAlignment="Center" VerticalAlignment="Center"/>
+                    </Border>
+                    <TextBlock x:Name="Step1Text" Grid.Column="1" Text="Copy zero-dependency plugin package (package.json · index.js · rpc.js · gui/)" FontSize="12.5" Foreground="#CBD5E1" VerticalAlignment="Center"/>
+                  </Grid>
+
+                  <Grid Margin="0,0,0,8">
+                    <Grid.ColumnDefinitions>
+                      <ColumnDefinition Width="26"/>
+                      <ColumnDefinition Width="*"/>
+                    </Grid.ColumnDefinitions>
+                    <Border x:Name="Step2Badge" Width="20" Height="20" CornerRadius="10" Background="#1E293B" BorderBrush="#334155" BorderThickness="1" HorizontalAlignment="Left">
+                      <TextBlock x:Name="Step2Icon" Text="2" FontSize="10.5" FontWeight="Bold" Foreground="#94A3B8" HorizontalAlignment="Center" VerticalAlignment="Center"/>
+                    </Border>
+                    <TextBlock x:Name="Step2Text" Grid.Column="1" Text="Remove legacy Electron gui-experimental.cjs bundle &amp; unblock Windows flags" FontSize="12.5" Foreground="#CBD5E1" VerticalAlignment="Center"/>
+                  </Grid>
+
+                  <Grid Margin="0,0,0,14">
+                    <Grid.ColumnDefinitions>
+                      <ColumnDefinition Width="26"/>
+                      <ColumnDefinition Width="*"/>
+                    </Grid.ColumnDefinitions>
+                    <Border x:Name="Step3Badge" Width="20" Height="20" CornerRadius="10" Background="#1E293B" BorderBrush="#334155" BorderThickness="1" HorizontalAlignment="Left">
+                      <TextBlock x:Name="Step3Icon" Text="3" FontSize="10.5" FontWeight="Bold" Foreground="#94A3B8" HorizontalAlignment="Center" VerticalAlignment="Center"/>
+                    </Border>
+                    <TextBlock x:Name="Step3Text" Grid.Column="1" Text="Restart OpenCode Desktop &amp; approve 'Custom Providers' (server-write)" FontSize="12.5" Foreground="#CBD5E1" VerticalAlignment="Center"/>
+                  </Grid>
+
+                  <WrapPanel>
+                    <Button x:Name="BtnInstallPlugin" Style="{StaticResource BtnPrimary}" Content="Install / Update Plugin" Padding="24,10" FontSize="13.5" Margin="0,0,10,6"/>
+                    <Button x:Name="BtnUninstallPlugin" Style="{StaticResource BtnDanger}" Content="Uninstall" Padding="16,10" Margin="0,0,10,6"/>
+                    <Button x:Name="BtnJumpToDirectSetup" Style="{StaticResource BtnAccent}" Content="Direct Setup (All Versions) &#x2192;" Padding="16,10" Margin="0,0,0,6"/>
+                  </WrapPanel>
+                </StackPanel>
+              </Border>
+
+              <!-- Activity Log Card -->
+              <Border Background="#111827" BorderBrush="#1F2B3E" BorderThickness="1" CornerRadius="12" Padding="14">
+                <StackPanel>
+                  <TextBlock Text="Activity Log" FontSize="12.5" FontWeight="SemiBold" Foreground="#94A3B8" Margin="0,0,0,7"/>
+                  <TextBox x:Name="TxtInstallLog" IsReadOnly="True" TextWrapping="Wrap" AcceptsReturn="True"
+                           Height="130" VerticalScrollBarVisibility="Auto" VerticalContentAlignment="Top"
+                           Background="#06090F" BorderBrush="#1E293B" FontFamily="Consolas" FontSize="11.5" Foreground="#93C5FD" Padding="10,8"/>
+                </StackPanel>
+              </Border>
+            </StackPanel>
+          </ScrollViewer>
+
+          <!-- VIEW 2: DIRECT PROVIDER SETUP -->
+          <ScrollViewer x:Name="PanelSetup" VerticalScrollBarVisibility="Auto" Visibility="Collapsed">
+            <StackPanel Margin="0,0,4,12">
+              <!-- Format & Load -->
+              <Border Background="#111827" BorderBrush="#1F2B3E" BorderThickness="1" CornerRadius="12" Padding="14" Margin="0,0,0,10">
+                <Grid>
                   <Grid.ColumnDefinitions>
-                    <ColumnDefinition Width="*"/>
-                    <ColumnDefinition Width="Auto"/>
-                    <ColumnDefinition Width="Auto"/>
-                  </Grid.ColumnDefinitions>
-                  <TextBox x:Name="TxtConfigDir" Grid.Column="0" Margin="0,0,8,0"/>
-                  <Button x:Name="BtnBrowseConfig" Grid.Column="1" Style="{StaticResource BtnBase}" Content="Browse..." Margin="0,0,8,0"/>
-                  <Button x:Name="BtnOpenPluginsFolder" Grid.Column="2" Style="{StaticResource BtnBase}" Content="Open Folder"/>
-                </Grid>
-                <TextBlock x:Name="TxtPluginDestPreview" FontSize="11.5" Foreground="#8B949E" FontFamily="Consolas"/>
-                <CheckBox x:Name="ChkAutoRestart" IsChecked="True" Margin="0,10,0,0"
-                          Content="Automatically restart OpenCode Desktop if running (so Settings -> Custom Providers appears immediately)"/>
-              </StackPanel>
-            </Border>
-
-            <Border Background="#161B22" BorderBrush="#30363D" BorderThickness="1" CornerRadius="8" Padding="14" Margin="0,0,0,12">
-              <StackPanel>
-                <TextBlock Text="Plugin Actions" FontSize="13" FontWeight="SemiBold" Foreground="#F0F6FC" Margin="0,0,0,10"/>
-                <WrapPanel>
-                  <Button x:Name="BtnInstallPlugin" Style="{StaticResource BtnPrimary}" Content="Install / Update Plugin" Padding="18,9" Margin="0,0,10,6"/>
-                  <Button x:Name="BtnUninstallPlugin" Style="{StaticResource BtnDanger}" Content="Uninstall Plugin" Padding="14,9" Margin="0,0,10,6"/>
-                  <Button x:Name="BtnJumpToDirectSetup" Style="{StaticResource BtnBlue}" Content="Open Direct Provider Setup (Works on Older Versions Too)" Padding="14,9" Margin="0,0,0,6"/>
-                </WrapPanel>
-                <TextBlock Text="No Node.js or npm needed. Installs package.json, index.js, and gui-experimental.cjs and unblocks Windows security flags."
-                           FontSize="11.5" Foreground="#8B949E" TextWrapping="Wrap" Margin="0,6,0,0"/>
-              </StackPanel>
-            </Border>
-
-            <Border Background="#161B22" BorderBrush="#30363D" BorderThickness="1" CornerRadius="8" Padding="14">
-              <StackPanel>
-                <TextBlock Text="Installer Log" FontSize="13" FontWeight="SemiBold" Foreground="#F0F6FC" Margin="0,0,0,6"/>
-                <TextBox x:Name="TxtInstallLog" IsReadOnly="True" TextWrapping="Wrap" AcceptsReturn="True"
-                         Height="155" VerticalScrollBarVisibility="Auto" VerticalContentAlignment="Top"
-                         Background="#0B0F14" FontFamily="Consolas" FontSize="11.5" Foreground="#A5D6FF"/>
-              </StackPanel>
-            </Border>
-          </StackPanel>
-        </ScrollViewer>
-      </TabItem>
-
-      <!-- TAB 2: UNIVERSAL DIRECT CONFIGURATOR (ALL OPENCODE VERSIONS) -->
-      <TabItem x:Name="TabDirectSetup" Header="2. Direct Provider Setup (All Versions: v1.x / v2.x)">
-        <ScrollViewer VerticalScrollBarVisibility="Auto" Padding="0,12,0,0">
-          <StackPanel>
-            <!-- Format & Load existing -->
-            <Border Background="#161B22" BorderBrush="#30363D" BorderThickness="1" CornerRadius="8" Padding="12" Margin="0,0,0,10">
-              <Grid>
-                <Grid.ColumnDefinitions>
-                  <ColumnDefinition Width="1.2*"/>
-                  <ColumnDefinition Width="12"/>
-                  <ColumnDefinition Width="1.1*"/>
-                  <ColumnDefinition Width="Auto"/>
-                </Grid.ColumnDefinitions>
-                <StackPanel Grid.Column="0">
-                  <TextBlock Text="Config Schema Format (Auto handles old v1.x &amp; new v2.x)" FontSize="11.5" Foreground="#8B949E" Margin="0,0,0,4"/>
-                  <ComboBox x:Name="CmbSchemaMode" SelectedIndex="0">
-                    <ComboBoxItem Content="Auto-Detect (Recommended)"/>
-                    <ComboBoxItem Content="OpenCode V2 (providers + package + settings)"/>
-                    <ComboBoxItem Content="OpenCode Legacy V1 (provider + npm + options)"/>
-                  </ComboBox>
-                </StackPanel>
-                <StackPanel Grid.Column="2">
-                  <TextBlock Text="Existing Providers in Config" FontSize="11.5" Foreground="#8B949E" Margin="0,0,0,4"/>
-                  <ComboBox x:Name="CmbExistingProviders"/>
-                </StackPanel>
-                <StackPanel Grid.Column="3" Orientation="Horizontal" VerticalAlignment="Bottom" Margin="8,0,0,0">
-                  <Button x:Name="BtnLoadProvider" Style="{StaticResource BtnBase}" Content="Load" Margin="0,0,6,0" Padding="10,6"/>
-                  <Button x:Name="BtnDeleteProvider" Style="{StaticResource BtnDanger}" Content="Delete" Padding="10,6"/>
-                </StackPanel>
-              </Grid>
-            </Border>
-
-            <!-- Provider Connection Fields -->
-            <Border Background="#161B22" BorderBrush="#30363D" BorderThickness="1" CornerRadius="8" Padding="12" Margin="0,0,0,10">
-              <StackPanel>
-                <Grid Margin="0,0,0,8">
-                  <Grid.ColumnDefinitions>
-                    <ColumnDefinition Width="*"/>
+                    <ColumnDefinition Width="1.2*"/>
                     <ColumnDefinition Width="12"/>
-                    <ColumnDefinition Width="*"/>
+                    <ColumnDefinition Width="1.1*"/>
+                    <ColumnDefinition Width="Auto"/>
                   </Grid.ColumnDefinitions>
                   <StackPanel Grid.Column="0">
-                    <TextBlock Text="Display Name" FontSize="11.5" Foreground="#8B949E" Margin="0,0,0,3"/>
-                    <TextBox x:Name="TxtProvName" Text="My Proxy"/>
+                    <TextBlock Text="Config Schema Format" FontSize="11.5" Foreground="#8B9BB4" Margin="0,0,0,4"/>
+                    <ComboBox x:Name="CmbSchemaMode" SelectedIndex="0">
+                      <ComboBoxItem Content="Auto-Detect (Recommended)"/>
+                      <ComboBoxItem Content="OpenCode V2 (providers + package + settings)"/>
+                      <ComboBoxItem Content="OpenCode Legacy V1 (provider + npm + options)"/>
+                    </ComboBox>
                   </StackPanel>
                   <StackPanel Grid.Column="2">
-                    <TextBlock Text="Provider ID (slug)" FontSize="11.5" Foreground="#8B949E" Margin="0,0,0,3"/>
-                    <TextBox x:Name="TxtProvId" Text="my-proxy"/>
+                    <TextBlock Text="Existing Providers in Config" FontSize="11.5" Foreground="#8B9BB4" Margin="0,0,0,4"/>
+                    <ComboBox x:Name="CmbExistingProviders"/>
+                  </StackPanel>
+                  <StackPanel Grid.Column="3" Orientation="Horizontal" VerticalAlignment="Bottom" Margin="8,0,0,0">
+                    <Button x:Name="BtnLoadProvider" Style="{StaticResource BtnBase}" Content="Load" Margin="0,0,6,0" Padding="12,7"/>
+                    <Button x:Name="BtnDeleteProvider" Style="{StaticResource BtnDanger}" Content="Delete" Padding="12,7"/>
                   </StackPanel>
                 </Grid>
+              </Border>
 
-                <Grid Margin="0,0,0,8">
-                  <Grid.ColumnDefinitions>
-                    <ColumnDefinition Width="*"/>
-                    <ColumnDefinition Width="12"/>
-                    <ColumnDefinition Width="*"/>
-                  </Grid.ColumnDefinitions>
-                  <StackPanel Grid.Column="0">
-                    <TextBlock Text="API Compatibility" FontSize="11.5" Foreground="#8B949E" Margin="0,0,0,3"/>
-                    <ComboBox x:Name="CmbProtocol" SelectedIndex="0"/>
-                  </StackPanel>
-                  <StackPanel Grid.Column="2">
-                    <TextBlock Text="Base URL (always keep /v1 if endpoint uses /v1)" FontSize="11.5" Foreground="#8B949E" Margin="0,0,0,3"/>
-                    <TextBox x:Name="TxtBaseUrl" Text="https://api.example.com/v1"/>
-                  </StackPanel>
-                </Grid>
+              <!-- Connection -->
+              <Border Background="#111827" BorderBrush="#1F2B3E" BorderThickness="1" CornerRadius="12" Padding="14" Margin="0,0,0,10">
+                <StackPanel>
+                  <Grid Margin="0,0,0,8">
+                    <Grid.ColumnDefinitions>
+                      <ColumnDefinition Width="*"/>
+                      <ColumnDefinition Width="12"/>
+                      <ColumnDefinition Width="*"/>
+                    </Grid.ColumnDefinitions>
+                    <StackPanel Grid.Column="0">
+                      <TextBlock Text="Display Name" FontSize="11.5" Foreground="#8B9BB4" Margin="0,0,0,4"/>
+                      <TextBox x:Name="TxtProvName" Text="My Proxy"/>
+                    </StackPanel>
+                    <StackPanel Grid.Column="2">
+                      <TextBlock Text="Provider ID (slug)" FontSize="11.5" Foreground="#8B9BB4" Margin="0,0,0,4"/>
+                      <TextBox x:Name="TxtProvId" Text="my-proxy" FontFamily="Consolas"/>
+                    </StackPanel>
+                  </Grid>
+                  <Grid Margin="0,0,0,8">
+                    <Grid.ColumnDefinitions>
+                      <ColumnDefinition Width="*"/>
+                      <ColumnDefinition Width="12"/>
+                      <ColumnDefinition Width="*"/>
+                    </Grid.ColumnDefinitions>
+                    <StackPanel Grid.Column="0">
+                      <TextBlock Text="API Compatibility" FontSize="11.5" Foreground="#8B9BB4" Margin="0,0,0,4"/>
+                      <ComboBox x:Name="CmbProtocol" SelectedIndex="0"/>
+                    </StackPanel>
+                    <StackPanel Grid.Column="2">
+                      <TextBlock Text="Base URL (keep /v1 if used)" FontSize="11.5" Foreground="#8B9BB4" Margin="0,0,0,4"/>
+                      <TextBox x:Name="TxtBaseUrl" Text="https://api.example.com/v1" FontFamily="Consolas"/>
+                    </StackPanel>
+                  </Grid>
+                  <Grid>
+                    <Grid.ColumnDefinitions>
+                      <ColumnDefinition Width="*"/>
+                      <ColumnDefinition Width="Auto"/>
+                    </Grid.ColumnDefinitions>
+                    <StackPanel Grid.Column="0">
+                      <TextBlock x:Name="TxtApiKeyLabel" Text="API Key (or {env:MY_KEY})" FontSize="11.5" Foreground="#8B9BB4" Margin="0,0,0,4"/>
+                      <PasswordBox x:Name="TxtApiKey"/>
+                    </StackPanel>
+                    <StackPanel Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Bottom" Margin="8,0,0,0">
+                      <Button x:Name="BtnFetchModels" Style="{StaticResource BtnAccent}" Content="Test &amp; Fetch Models" Padding="14,7.5"/>
+                    </StackPanel>
+                  </Grid>
+                  <TextBlock x:Name="TxtFetchStatus" FontSize="11.5" Foreground="#8B9BB4" Margin="0,6,0,0" TextWrapping="Wrap"/>
+                </StackPanel>
+              </Border>
 
+              <!-- Models & Limits -->
+              <Border Background="#111827" BorderBrush="#1F2B3E" BorderThickness="1" CornerRadius="12" Padding="14" Margin="0,0,0,10">
+                <StackPanel>
+                  <Grid Margin="0,0,0,8">
+                    <Grid.ColumnDefinitions>
+                      <ColumnDefinition Width="*"/>
+                      <ColumnDefinition Width="Auto"/>
+                    </Grid.ColumnDefinitions>
+                    <TextBlock x:Name="TxtModelsCount" Text="Models (0)" FontSize="13.5" FontWeight="SemiBold" Foreground="#F1F5F9" VerticalAlignment="Center"/>
+                    <StackPanel Grid.Column="1" Orientation="Horizontal">
+                      <TextBox x:Name="TxtManualModelId" Width="220" Margin="0,0,6,0" FontFamily="Consolas" ToolTip="Comma-separated model IDs"/>
+                      <Button x:Name="BtnAddManualModel" Style="{StaticResource BtnBase}" Content="+ Add Model" Margin="0,0,6,0"/>
+                      <Button x:Name="BtnRemoveSelectedModel" Style="{StaticResource BtnDanger}" Content="Remove"/>
+                    </StackPanel>
+                  </Grid>
+
+                  <ListBox x:Name="LstModels" Height="120" Background="#070B12" BorderBrush="#1F2B3E" Foreground="#E2E8F0" FontFamily="Consolas" FontSize="12" Margin="0,0,0,10" Padding="4"/>
+
+                  <Grid Margin="0,0,0,8">
+                    <Grid.ColumnDefinitions>
+                      <ColumnDefinition Width="*"/>
+                      <ColumnDefinition Width="12"/>
+                      <ColumnDefinition Width="*"/>
+                    </Grid.ColumnDefinitions>
+                    <StackPanel Grid.Column="0">
+                      <TextBlock Text="Context Limit (e.g. 200000 or 1m)" FontSize="11.5" Foreground="#8B9BB4" Margin="0,0,0,4"/>
+                      <TextBox x:Name="TxtCtxLim" Text="200000" FontFamily="Consolas"/>
+                      <WrapPanel Margin="0,5,0,0">
+                        <Button x:Name="BtnCtx128k" Style="{StaticResource BtnChip}" Content="128K" Margin="0,0,4,0"/>
+                        <Button x:Name="BtnCtx200k" Style="{StaticResource BtnChip}" Content="200K" Margin="0,0,4,0"/>
+                        <Button x:Name="BtnCtx400k" Style="{StaticResource BtnChip}" Content="400K" Margin="0,0,4,0"/>
+                        <Button x:Name="BtnCtx1m" Style="{StaticResource BtnChip}" Content="1M" Margin="0,0,4,0"/>
+                        <Button x:Name="BtnCtxAuto" Style="{StaticResource BtnChip}" Content="Auto"/>
+                      </WrapPanel>
+                    </StackPanel>
+                    <StackPanel Grid.Column="2">
+                      <TextBlock Text="Output Limit (e.g. 32000 or 64k)" FontSize="11.5" Foreground="#8B9BB4" Margin="0,0,0,4"/>
+                      <TextBox x:Name="TxtOutLim" Text="" FontFamily="Consolas"/>
+                      <WrapPanel Margin="0,5,0,0">
+                        <Button x:Name="BtnOut16k" Style="{StaticResource BtnChip}" Content="16K" Margin="0,0,4,0"/>
+                        <Button x:Name="BtnOut32k" Style="{StaticResource BtnChip}" Content="32K" Margin="0,0,4,0"/>
+                        <Button x:Name="BtnOut64k" Style="{StaticResource BtnChip}" Content="64K" Margin="0,0,4,0"/>
+                        <Button x:Name="BtnOut128k" Style="{StaticResource BtnChip}" Content="128K" Margin="0,0,4,0"/>
+                        <Button x:Name="BtnOutAuto" Style="{StaticResource BtnChip}" Content="Auto"/>
+                      </WrapPanel>
+                    </StackPanel>
+                  </Grid>
+
+                  <TextBlock Text="Reasoning / Effort Variants (includes Xhigh, Max &amp; Ultra)" FontSize="11.5" Foreground="#8B9BB4" Margin="0,4,0,6"/>
+                  <WrapPanel Margin="0,0,0,8">
+                    <CheckBox x:Name="ChkEffLow" Content="low" IsChecked="True" Margin="0,0,14,4"/>
+                    <CheckBox x:Name="ChkEffMed" Content="medium" IsChecked="True" Margin="0,0,14,4"/>
+                    <CheckBox x:Name="ChkEffHigh" Content="high" IsChecked="True" Margin="0,0,14,4"/>
+                    <CheckBox x:Name="ChkEffXhigh" Content="xhigh" IsChecked="True" Margin="0,0,14,4"/>
+                    <CheckBox x:Name="ChkEffMax" Content="max" IsChecked="True" Margin="0,0,14,4"/>
+                    <CheckBox x:Name="ChkEffUltra" Content="ultra" IsChecked="True" Margin="0,0,14,4"/>
+                    <TextBlock Text="Ultra sends:" Foreground="#8B9BB4" FontSize="11.5" VerticalAlignment="Center" Margin="0,0,6,4"/>
+                    <ComboBox x:Name="CmbUltraTarget" Width="92" SelectedIndex="0" Margin="0,0,8,4">
+                      <ComboBoxItem Content="xhigh"/>
+                      <ComboBoxItem Content="max"/>
+                      <ComboBoxItem Content="ultra"/>
+                    </ComboBox>
+                  </WrapPanel>
+
+                  <StackPanel Margin="0,0,0,10">
+                    <TextBlock Text="Model API Compatibility Override" FontSize="11.5" Foreground="#8B9BB4" Margin="0,0,0,4"/>
+                    <ComboBox x:Name="CmbModelProtocol" SelectedIndex="0"/>
+                  </StackPanel>
+
+                  <WrapPanel>
+                    <Button x:Name="BtnApplySelectedModel" Style="{StaticResource BtnBase}" Content="Apply to Selected Model" Margin="0,0,8,0"/>
+                    <Button x:Name="BtnApplyAllModels" Style="{StaticResource BtnAccent}" Content="Apply Limits &amp; Efforts to All Models"/>
+                  </WrapPanel>
+                </StackPanel>
+              </Border>
+
+              <!-- Save Footer -->
+              <Border Background="#111827" BorderBrush="#1F2B3E" BorderThickness="1" CornerRadius="12" Padding="14">
                 <Grid>
                   <Grid.ColumnDefinitions>
                     <ColumnDefinition Width="*"/>
                     <ColumnDefinition Width="Auto"/>
                   </Grid.ColumnDefinitions>
-                  <StackPanel Grid.Column="0">
-                    <TextBlock x:Name="TxtApiKeyLabel" Text="API Key (or {env:MY_KEY})" FontSize="11.5" Foreground="#8B949E" Margin="0,0,0,3"/>
-                    <PasswordBox x:Name="TxtApiKey"/>
+                  <StackPanel Grid.Column="0" VerticalAlignment="Center">
+                    <CheckBox x:Name="ChkSetDefaultModel" Content="Set first model as default OpenCode model"/>
+                    <TextBlock x:Name="TxtDirectSaveStatus" FontSize="11.5" Foreground="#4ADE80" Margin="0,5,0,0" TextWrapping="Wrap"/>
                   </StackPanel>
-                  <StackPanel Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Bottom" Margin="8,0,0,0">
-                    <Button x:Name="BtnFetchModels" Style="{StaticResource BtnBlue}" Content="Test &amp; Fetch Models" Padding="12,7"/>
-                  </StackPanel>
+                  <Button x:Name="BtnSaveDirectProvider" Grid.Column="1" Style="{StaticResource BtnPrimary}" Content="Save Provider to Config" Padding="20,9"/>
                 </Grid>
-                <TextBlock x:Name="TxtFetchStatus" FontSize="11.5" Foreground="#8B949E" Margin="0,6,0,0" TextWrapping="Wrap"/>
-              </StackPanel>
-            </Border>
+              </Border>
+            </StackPanel>
+          </ScrollViewer>
 
-            <!-- Models & Limits & Efforts -->
-            <Border Background="#161B22" BorderBrush="#30363D" BorderThickness="1" CornerRadius="8" Padding="12" Margin="0,0,0,10">
-              <StackPanel>
-                <Grid Margin="0,0,0,8">
-                  <Grid.ColumnDefinitions>
-                    <ColumnDefinition Width="*"/>
-                    <ColumnDefinition Width="Auto"/>
-                  </Grid.ColumnDefinitions>
-                  <TextBlock x:Name="TxtModelsCount" Text="Models (0)" FontSize="13" FontWeight="SemiBold" Foreground="#F0F6FC" VerticalAlignment="Center"/>
-                  <StackPanel Grid.Column="1" Orientation="Horizontal">
-                    <TextBox x:Name="TxtManualModelId" Width="210" Margin="0,0,6,0" ToolTip="Comma-separated model IDs"/>
-                    <Button x:Name="BtnAddManualModel" Style="{StaticResource BtnBase}" Content="+ Add Model ID" Margin="0,0,6,0"/>
-                    <Button x:Name="BtnRemoveSelectedModel" Style="{StaticResource BtnDanger}" Content="Remove Selected"/>
-                  </StackPanel>
-                </Grid>
-
-                <ListBox x:Name="LstModels" Height="115" Background="#0B0F14" BorderBrush="#30363D" Foreground="#E6EDF3" FontFamily="Consolas" FontSize="12" Margin="0,0,0,10"/>
-
-                <!-- Selected / Batch Limits & Efforts -->
-                <Grid Margin="0,0,0,8">
-                  <Grid.ColumnDefinitions>
-                    <ColumnDefinition Width="*"/>
-                    <ColumnDefinition Width="12"/>
-                    <ColumnDefinition Width="*"/>
-                  </Grid.ColumnDefinitions>
-                  <StackPanel Grid.Column="0">
-                    <TextBlock Text="Context Limit (e.g. 200000 or 1m)" FontSize="11.5" Foreground="#8B949E" Margin="0,0,0,3"/>
-                    <TextBox x:Name="TxtCtxLim" Text="200000"/>
-                    <WrapPanel Margin="0,5,0,0">
-                      <Button x:Name="BtnCtx128k" Style="{StaticResource BtnChip}" Content="128K" Margin="0,0,4,0"/>
-                      <Button x:Name="BtnCtx200k" Style="{StaticResource BtnChip}" Content="200K" Margin="0,0,4,0"/>
-                      <Button x:Name="BtnCtx400k" Style="{StaticResource BtnChip}" Content="400K" Margin="0,0,4,0"/>
-                      <Button x:Name="BtnCtx1m" Style="{StaticResource BtnChip}" Content="1M" Margin="0,0,4,0"/>
-                      <Button x:Name="BtnCtxAuto" Style="{StaticResource BtnChip}" Content="Auto"/>
-                    </WrapPanel>
-                  </StackPanel>
-                  <StackPanel Grid.Column="2">
-                    <TextBlock Text="Output Limit (e.g. 32000 or 64k)" FontSize="11.5" Foreground="#8B949E" Margin="0,0,0,3"/>
-                    <TextBox x:Name="TxtOutLim" Text=""/>
-                    <WrapPanel Margin="0,5,0,0">
-                      <Button x:Name="BtnOut16k" Style="{StaticResource BtnChip}" Content="16K" Margin="0,0,4,0"/>
-                      <Button x:Name="BtnOut32k" Style="{StaticResource BtnChip}" Content="32K" Margin="0,0,4,0"/>
-                      <Button x:Name="BtnOut64k" Style="{StaticResource BtnChip}" Content="64K" Margin="0,0,4,0"/>
-                      <Button x:Name="BtnOut128k" Style="{StaticResource BtnChip}" Content="128K" Margin="0,0,4,0"/>
-                      <Button x:Name="BtnOutAuto" Style="{StaticResource BtnChip}" Content="Auto"/>
-                    </WrapPanel>
-                  </StackPanel>
-                </Grid>
-
-                <TextBlock Text="Reasoning / Effort Variants (includes Xhigh, Max &amp; Ultra)" FontSize="11.5" Foreground="#8B949E" Margin="0,4,0,5"/>
-                <WrapPanel Margin="0,0,0,8">
-                  <CheckBox x:Name="ChkEffLow" Content="low" IsChecked="True" Margin="0,0,12,4"/>
-                  <CheckBox x:Name="ChkEffMed" Content="medium" IsChecked="True" Margin="0,0,12,4"/>
-                  <CheckBox x:Name="ChkEffHigh" Content="high" IsChecked="True" Margin="0,0,12,4"/>
-                  <CheckBox x:Name="ChkEffXhigh" Content="xhigh" IsChecked="True" Margin="0,0,12,4"/>
-                  <CheckBox x:Name="ChkEffMax" Content="max" IsChecked="True" Margin="0,0,12,4"/>
-                  <CheckBox x:Name="ChkEffUltra" Content="ultra" IsChecked="True" Margin="0,0,14,4"/>
-                  <TextBlock Text="Ultra sends:" Foreground="#8B949E" FontSize="11.5" VerticalAlignment="Center" Margin="0,0,6,4"/>
-                  <ComboBox x:Name="CmbUltraTarget" Width="90" SelectedIndex="0" Margin="0,0,12,4">
-                    <ComboBoxItem Content="xhigh"/>
-                    <ComboBoxItem Content="max"/>
-                    <ComboBoxItem Content="ultra"/>
-                  </ComboBox>
-                </WrapPanel>
-
-                <StackPanel Margin="0,0,0,8">
-                  <TextBlock Text="Model API Compatibility Override (e.g. mix Anthropic &amp; OpenAI models in same provider)" FontSize="11.5" Foreground="#8B949E" Margin="0,0,0,3"/>
-                  <ComboBox x:Name="CmbModelProtocol" SelectedIndex="0"/>
+          <!-- VIEW 3: WHAT'S NEW -->
+          <ScrollViewer x:Name="PanelWhatsNew" VerticalScrollBarVisibility="Auto" Visibility="Collapsed">
+            <StackPanel Margin="0,0,4,12">
+              <Border Background="#111827" BorderBrush="#1F2B3E" BorderThickness="1" CornerRadius="12" Padding="16" Margin="0,0,0,10">
+                <StackPanel>
+                  <TextBlock Text="What's New in Plugin v2.1.0" FontSize="15" FontWeight="Bold" Foreground="#F8FAFC" Margin="0,0,0,4"/>
+                  <TextBlock Text="Built natively for OpenCode v2.6.6+ (Rune + Psychoscript + Server RPC, Contract 1.22)." FontSize="12.5" Foreground="#94A3B8"/>
                 </StackPanel>
+              </Border>
 
-                <WrapPanel>
-                  <Button x:Name="BtnApplySelectedModel" Style="{StaticResource BtnBase}" Content="Apply to Selected Model" Margin="0,0,8,0"/>
-                  <Button x:Name="BtnApplyAllModels" Style="{StaticResource BtnBlue}" Content="Apply Limits &amp; Efforts to All Models"/>
-                </WrapPanel>
-              </StackPanel>
-            </Border>
-
-            <!-- Save Footer -->
-            <Border Background="#161B22" BorderBrush="#30363D" BorderThickness="1" CornerRadius="8" Padding="12">
-              <Grid>
-                <Grid.ColumnDefinitions>
-                  <ColumnDefinition Width="*"/>
-                  <ColumnDefinition Width="Auto"/>
-                </Grid.ColumnDefinitions>
-                <StackPanel Grid.Column="0" VerticalAlignment="Center">
-                  <CheckBox x:Name="ChkSetDefaultModel" Content="Set first model as default OpenCode model"/>
-                  <TextBlock x:Name="TxtDirectSaveStatus" FontSize="11.5" Foreground="#3FB950" Margin="0,4,0,0" TextWrapping="Wrap"/>
+              <Border Background="#111827" BorderBrush="#1D4ED8" BorderThickness="1" CornerRadius="12" Padding="14" Margin="0,0,0,10">
+                <StackPanel>
+                  <TextBlock Text="NEW  ·  Gateway Model Sync &amp; Diff" FontSize="13" FontWeight="SemiBold" Foreground="#93C5FD" Margin="0,0,0,4"/>
+                  <TextBlock TextWrapping="Wrap" FontSize="12.5" Foreground="#CBD5E1"
+                             Text="Scan any custom provider (or all gateways at once) via Settings -> Custom Providers or /custom-provider-sync. Review newly added models (+), missing models (-), and changed context/output limits (~) before applying selectively."/>
                 </StackPanel>
-                <Button x:Name="BtnSaveDirectProvider" Grid.Column="1" Style="{StaticResource BtnPrimary}" Content="Save Provider to Config" Padding="18,9"/>
-              </Grid>
-            </Border>
-          </StackPanel>
-        </ScrollViewer>
-      </TabItem>
-    </TabControl>
+              </Border>
+
+              <Border Background="#111827" BorderBrush="#1F2B3E" BorderThickness="1" CornerRadius="12" Padding="14" Margin="0,0,0,10">
+                <StackPanel>
+                  <TextBlock Text="Native OpenCode v2.6+ Architecture" FontSize="13" FontWeight="SemiBold" Foreground="#86EFAC" Margin="0,0,0,4"/>
+                  <TextBlock TextWrapping="Wrap" FontSize="12.5" Foreground="#CBD5E1"
+                             Text="Migrated completely from legacy Electron gui-experimental.cjs to Psychoscript (gui/plugin.toml + gui/init.js) with zero-dependency Server RPC (index.js + rpc.js). Works across Desktop, Web, and remote servers."/>
+                </StackPanel>
+              </Border>
+
+              <Border Background="#111827" BorderBrush="#1F2B3E" BorderThickness="1" CornerRadius="12" Padding="14" Margin="0,0,0,10">
+                <StackPanel>
+                  <TextBlock Text="Gateway Model Discovery &amp; New Protocols" FontSize="13" FontWeight="SemiBold" Foreground="#E2E8F0" Margin="0,0,0,4"/>
+                  <TextBlock TextWrapping="Wrap" FontSize="12.5" Foreground="#CBD5E1"
+                             Text="Supports native OpenCode v2.6 discovery (openai, openrouter, litellm), anthropic-compatible, openai/chat, and openai/responses while preserving canonical, compatibility, body, identity, and timeout fields."/>
+                </StackPanel>
+              </Border>
+
+              <Border Background="#0F1C2E" BorderBrush="#2563EB" BorderThickness="1" CornerRadius="12" Padding="14">
+                <StackPanel>
+                  <TextBlock Text="First-Launch Checklist" FontSize="13" FontWeight="SemiBold" Foreground="#BFDBFE" Margin="0,0,0,4"/>
+                  <TextBlock TextWrapping="Wrap" FontSize="12.5" Foreground="#DBEAFE"
+                             Text="1. Click 'Install / Update Plugin' on Tab 1.  2. Open OpenCode Desktop and click 'Enable' on the permission prompt (capability: server-write).  3. Go to Settings -> Custom Providers or type /custom-provider or /custom-provider-sync."/>
+                </StackPanel>
+              </Border>
+            </StackPanel>
+          </ScrollViewer>
+        </Grid>
+
+        <!-- Minimal Footer -->
+        <Border Grid.Row="4" Background="#0A0F1A" CornerRadius="0,0,14,14" BorderBrush="#1E293B" BorderThickness="0,1,0,0" Padding="18,8">
+          <Grid>
+            <TextBlock x:Name="TxtSubHeader" Text="Initializing..." FontSize="11" Foreground="#64748B" VerticalAlignment="Center"/>
+            <TextBlock Text="No Node.js or npm required  ·  Synchronized via opencode.jsonc" FontSize="11" Foreground="#475569" HorizontalAlignment="Right" VerticalAlignment="Center"/>
+          </Grid>
+        </Border>
+      </Grid>
+    </Border>
   </Grid>
 </Window>
 '@
@@ -740,6 +1277,68 @@ $nsMgr.AddNamespace("x", "http://schemas.microsoft.com/winfx/2006/xaml")
 foreach ($node in $xaml.SelectNodes("//*[@x:Name]", $nsMgr)) {
   $name = $node.GetAttribute("Name", "http://schemas.microsoft.com/winfx/2006/xaml")
   $controls[$name] = $window.FindName($name)
+}
+
+# Window chrome interactions
+$controls.TitleBar.Add_MouseLeftButtonDown({
+  if ($_.ClickCount -eq 2) {
+    $window.WindowState = if ($window.WindowState -eq "Maximized") { "Normal" } else { "Maximized" }
+  } else {
+    try { $window.DragMove() } catch { }
+  }
+})
+$controls.BtnWinMin.Add_Click({ $window.WindowState = "Minimized" })
+$controls.BtnWinClose.Add_Click({ $window.Close() })
+
+# Segmented navigation
+function Select-NavTab([string]$TabName) {
+  $controls.PanelInstall.Visibility  = if ($TabName -eq "Install")  { "Visible" } else { "Collapsed" }
+  $controls.PanelSetup.Visibility    = if ($TabName -eq "Setup")    { "Visible" } else { "Collapsed" }
+  $controls.PanelWhatsNew.Visibility = if ($TabName -eq "WhatsNew") { "Visible" } else { "Collapsed" }
+
+  foreach ($pair in @(
+    @{ Btn = $controls.NavInstall;  Active = ($TabName -eq "Install") },
+    @{ Btn = $controls.NavSetup;    Active = ($TabName -eq "Setup") },
+    @{ Btn = $controls.NavWhatsNew; Active = ($TabName -eq "WhatsNew") }
+  )) {
+    if ($pair.Active) {
+      Set-Brush $pair.Btn "Background" "#1D4ED8"
+      Set-Brush $pair.Btn "Foreground" "#FFFFFF"
+    } else {
+      Set-Brush $pair.Btn "Background" "Transparent"
+      Set-Brush $pair.Btn "Foreground" "#94A3B8"
+    }
+  }
+}
+
+$controls.NavInstall.Add_Click({ Select-NavTab "Install" })
+$controls.NavSetup.Add_Click({ Select-NavTab "Setup" })
+$controls.NavWhatsNew.Add_Click({ Select-NavTab "WhatsNew" })
+
+# Step indicator helper
+function Set-StepState([int]$StepNum, [string]$State) {
+  $badge = $controls["Step${StepNum}Badge"]
+  $icon  = $controls["Step${StepNum}Icon"]
+  $text  = $controls["Step${StepNum}Text"]
+  if ($State -eq "done") {
+    Set-Brush $badge "Background" "#16A34A"
+    Set-Brush $badge "BorderBrush" "#4ADE80"
+    $icon.Text = [char]0x2713
+    Set-Brush $icon "Foreground" "#FFFFFF"
+    Set-Brush $text "Foreground" "#E2E8F0"
+  } elseif ($State -eq "active") {
+    Set-Brush $badge "Background" "#1D4ED8"
+    Set-Brush $badge "BorderBrush" "#60A5FA"
+    $icon.Text = [string]$StepNum
+    Set-Brush $icon "Foreground" "#FFFFFF"
+    Set-Brush $text "Foreground" "#F8FAFC"
+  } else {
+    Set-Brush $badge "Background" "#1E293B"
+    Set-Brush $badge "BorderBrush" "#334155"
+    $icon.Text = [string]$StepNum
+    Set-Brush $icon "Foreground" "#94A3B8"
+    Set-Brush $text "Foreground" "#CBD5E1"
+  }
 }
 
 # Populate Protocols combos
@@ -812,16 +1411,16 @@ function Refresh-Environment {
   $cfgDir = $controls.TxtConfigDir.Text.Trim()
   if (-not $cfgDir) { $cfgDir = Resolve-OpenCodeConfigDir "" }
   $targetDir = Join-Path (Join-Path $cfgDir "plugins") "custom-provider"
-  $controls.TxtPluginDestPreview.Text = "Install path: $targetDir"
+  $controls.TxtPluginDestPreview.Text = $targetDir
 
   $srcDir = Resolve-PluginSourceDir
-  $pkgVer = "1.0.0"
+  $pkgVer = "2.1.0"
   if ($srcDir -and (Test-Path -LiteralPath (Join-Path $srcDir "package.json"))) {
     try {
       $pkgVer = [string]((Get-Content -LiteralPath (Join-Path $srcDir "package.json") -Raw | ConvertFrom-Json).version)
     } catch { }
   }
-  $controls.TxtPluginVerBadge.Text = "Package v$pkgVer"
+  $controls.TxtPluginVerBadge.Text = "v$pkgVer"
 
   $desktopExe = Find-OpenCodeDesktopExe
   $verInfo = Get-OpenCodeVersionInfo $desktopExe
@@ -830,71 +1429,187 @@ function Refresh-Environment {
   if (Test-Path -LiteralPath $installedPkg) {
     try { $instVer = [string]((Get-Content -LiteralPath $installedPkg -Raw | ConvertFrom-Json).version) } catch { }
   }
-  $running = @(Get-Process -Name "OpenCode", "opencode-cli" -ErrorAction SilentlyContinue).Count -gt 0
+  $running = @(Get-Process -Name "opencode-desktop", "OpenCode", "opencode-cli" -ErrorAction SilentlyContinue).Count -gt 0
 
-  $ocText = if ($verInfo.RawVersion) { "OpenCode v$($verInfo.RawVersion)" } elseif ($desktopExe) { "OpenCode Desktop installed" } else { "OpenCode Desktop not auto-detected" }
-  $instText = if ($instVer) { "Plugin v$instVer installed" } else { "Plugin not installed yet" }
-  $runText = if ($running) { "OpenCode is currently running" } else { "OpenCode is closed" }
-  $controls.TxtSubHeader.Text = "$ocText  |  $instText  |  $runText"
+  # Update 3 live status cards
+  if ($verInfo.RawVersion) {
+    $controls.TxtCardOpenCode.Text = "v$($verInfo.RawVersion)"
+    if ($verInfo.SupportsGuiPlugin) {
+      Set-Brush $controls.DotOpenCode "Fill" "#22C55E"
+      $controls.TxtCardOpenCodeSub.Text = "Rune · Psychoscript ready"
+    } elseif ($verInfo.IsLegacyElectron) {
+      Set-Brush $controls.DotOpenCode "Fill" "#F59E0B"
+      $controls.TxtCardOpenCodeSub.Text = "Legacy Electron (update to 2.6+)"
+    } else {
+      Set-Brush $controls.DotOpenCode "Fill" "#F59E0B"
+      $controls.TxtCardOpenCodeSub.Text = "Older version (use Direct Setup)"
+    }
+  } else {
+    $controls.TxtCardOpenCode.Text = if ($desktopExe) { "Installed" } else { "Not Detected" }
+    Set-Brush $controls.DotOpenCode "Fill" "#3B82F6"
+    $controls.TxtCardOpenCodeSub.Text = if ($desktopExe) { "OpenCode Desktop found" } else { "Install target ready" }
+  }
+
+  if ($instVer) {
+    $controls.TxtCardPlugin.Text = "v$instVer"
+    if ($instVer -eq $pkgVer) {
+      Set-Brush $controls.DotPlugin "Fill" "#22C55E"
+      $controls.TxtCardPluginSub.Text = "Up to date"
+      Set-StepState 1 "done"
+      Set-StepState 2 "done"
+    } else {
+      Set-Brush $controls.DotPlugin "Fill" "#3B82F6"
+      $controls.TxtCardPluginSub.Text = "Update available -> v$pkgVer"
+      Set-StepState 1 "pending"
+      Set-StepState 2 "pending"
+    }
+  } else {
+    $controls.TxtCardPlugin.Text = "Not Installed"
+    Set-Brush $controls.DotPlugin "Fill" "#64748B"
+    $controls.TxtCardPluginSub.Text = "Click Install to deploy v$pkgVer"
+    Set-StepState 1 "pending"
+    Set-StepState 2 "pending"
+  }
+
+  if ($running) {
+    $controls.TxtCardProcess.Text = "Running"
+    Set-Brush $controls.DotProcess "Fill" "#22C55E"
+    $controls.TxtCardProcessSub.Text = "Will restart if checked"
+  } else {
+    $controls.TxtCardProcess.Text = "Closed"
+    Set-Brush $controls.DotProcess "Fill" "#64748B"
+    $controls.TxtCardProcessSub.Text = "Launch after installing"
+  }
+
+  $ocText = if ($verInfo.RawVersion) { "OpenCode v$($verInfo.RawVersion)" } elseif ($desktopExe) { "OpenCode Desktop detected" } else { "OpenCode not auto-detected" }
+  $instText = if ($instVer) { "Installed: v$instVer" } else { "Not installed yet" }
+  $runText = if ($running) { "Running" } else { "Closed" }
+  $controls.TxtSubHeader.Text = "$ocText  ·  $instText  ·  $runText"
 
   if ($verInfo.SupportsGuiPlugin -eq $true) {
-    $controls.CompatBanner.Background = [System.Windows.Media.BrushConverter]::new().ConvertFromString("#102218")
-    $controls.CompatBanner.BorderBrush = [System.Windows.Media.BrushConverter]::new().ConvertFromString("#2EA043")
-    $controls.TxtCompatBanner.Text = "Compatible: OpenCode v$($verInfo.RawVersion) supports Desktop Settings UI plugins. Install the plugin on Tab 1 (or manage providers directly on Tab 2)."
+    Set-Brush $controls.CompatBanner "Background" "#0B2418"
+    Set-Brush $controls.CompatBanner "BorderBrush" "#16A34A"
+    Set-Brush $controls.TxtCompatBanner "Foreground" "#BBF7D0"
+    $controls.TxtCompatBanner.Text = "Ready for OpenCode v$($verInfo.RawVersion): Install on Tab 1, then approve 'Custom Providers' (server-write) on launch."
+  } elseif ($verInfo.IsLegacyElectron) {
+    Set-Brush $controls.CompatBanner "Background" "#261B09"
+    Set-Brush $controls.CompatBanner "BorderBrush" "#D97706"
+    Set-Brush $controls.TxtCompatBanner "Foreground" "#FDE68A"
+    $controls.TxtCompatBanner.Text = "Legacy Electron (v$($verInfo.RawVersion)) detected. Update OpenCode to v2.6.0+ for the GUI plugin, or use Tab 2 (Direct Setup)."
   } elseif ($verInfo.SupportsGuiPlugin -eq $false) {
-    $controls.CompatBanner.Background = [System.Windows.Media.BrushConverter]::new().ConvertFromString("#251D0F")
-    $controls.CompatBanner.BorderBrush = [System.Windows.Media.BrushConverter]::new().ConvertFromString("#D29922")
-    $controls.TxtCompatBanner.Text = "Older OpenCode detected (v$($verInfo.RawVersion)): Desktop Settings UI plugins require OpenCode v2.2.0+. Use Tab 2 ('Direct Provider Setup') right here to configure Custom Providers, Context Limits, and Xhigh/Max/Ultra for ANY version (or update OpenCode to v2.2+/2.3)."
+    Set-Brush $controls.CompatBanner "Background" "#261B09"
+    Set-Brush $controls.CompatBanner "BorderBrush" "#D97706"
+    Set-Brush $controls.TxtCompatBanner "Foreground" "#FDE68A"
+    $controls.TxtCompatBanner.Text = "Older OpenCode (v$($verInfo.RawVersion)). Use Tab 2 (Direct Setup) for any v1.x/v2.x version, or update to v2.6+."
   } else {
-    $controls.CompatBanner.Background = [System.Windows.Media.BrushConverter]::new().ConvertFromString("#141C24")
-    $controls.CompatBanner.BorderBrush = [System.Windows.Media.BrushConverter]::new().ConvertFromString("#388BFD")
-    $controls.TxtCompatBanner.Text = "OpenCode Desktop v2.2+ supports Settings UI plugins (Tab 1). If you use CLI only or an older OpenCode build (< 2.2), Tab 2 works across ALL versions (v1.x & v2.x)."
+    Set-Brush $controls.CompatBanner "Background" "#0F1C2E"
+    Set-Brush $controls.CompatBanner "BorderBrush" "#2563EB"
+    Set-Brush $controls.TxtCompatBanner "Foreground" "#BFDBFE"
+    $controls.TxtCompatBanner.Text = "Tab 1 installs the OpenCode v2.6+ Psychoscript plugin. Tab 2 works directly with opencode.jsonc on ALL versions."
   }
 
   Refresh-ExistingProvidersDropdown
 }
 
+function Pump-UI {
+  [System.Windows.Forms.Application]::DoEvents()
+}
+
 function Invoke-PluginInstallGui {
   $srcDir = Resolve-PluginSourceDir
   if (-not $srcDir) {
-    [System.Windows.Forms.MessageBox]::Show("Could not find plugin files (package.json, index.js, gui-experimental.cjs) next to installer. Extract the ZIP archive first.", "Missing Files", [System.Windows.Forms.MessageBoxButtons]::OK, [System.Windows.Forms.MessageBoxIcon]::Error) | Out-Null
+    [System.Windows.Forms.MessageBox]::Show("Could not find OpenCode v2.6+ plugin files (package.json, index.js, rpc.js, gui\plugin.toml, gui\init.js) next to installer. Extract the ZIP archive first.", "Missing Files", [System.Windows.Forms.MessageBoxButtons]::OK, [System.Windows.Forms.MessageBoxIcon]::Error) | Out-Null
     return
   }
-  $cfgDir = $controls.TxtConfigDir.Text.Trim()
-  if (-not $cfgDir) { $cfgDir = Resolve-OpenCodeConfigDir "" }
-  $targetDir = Join-Path (Join-Path $cfgDir "plugins") "custom-provider"
-  New-Item -ItemType Directory -Path $targetDir -Force | Out-Null
 
-  $reqFiles = @("package.json", "index.js", "gui-experimental.cjs")
-  foreach ($f in $reqFiles) {
-    $s = Join-Path $srcDir $f
-    $d = Join-Path $targetDir $f
-    Copy-Item -LiteralPath $s -Destination $d -Force
-    try { Unblock-File -LiteralPath $d -ErrorAction SilentlyContinue } catch { }
-    if ((Get-Item -LiteralPath $d).Length -ne (Get-Item -LiteralPath $s).Length) {
-      throw "Verification mismatch copying $f"
+  $controls.BtnInstallPlugin.IsEnabled = $false
+  try {
+    $cfgDir = $controls.TxtConfigDir.Text.Trim()
+    if (-not $cfgDir) { $cfgDir = Resolve-OpenCodeConfigDir "" }
+    $targetDir = Join-Path (Join-Path $cfgDir "plugins") "custom-provider"
+    New-Item -ItemType Directory -Path $targetDir -Force | Out-Null
+
+    # Step 1: Copy files
+    Set-StepState 1 "active"
+    $controls.TxtProgressStep.Text = "Copying plugin files..."
+    $controls.InstallProgress.Value = 20
+    Pump-UI
+
+    $reqFiles = @("package.json", "index.js", "rpc.js", "gui\plugin.toml", "gui\init.js")
+    $optFiles = @("gui\icons\providers.svg")
+    $allFiles = @($reqFiles)
+    foreach ($rel in $optFiles) {
+      if (Test-Path -LiteralPath (Join-Path $srcDir $rel)) { $allFiles += $rel }
     }
-  }
-  Append-Log "Installed plugin files to: $targetDir"
 
-  $running = Get-Process -Name "OpenCode", "opencode-cli" -ErrorAction SilentlyContinue
-  $desktopExe = Find-OpenCodeDesktopExe
-  if ($running -and $controls.ChkAutoRestart.IsChecked) {
-    Append-Log "Stopping running OpenCode processes..."
-    $running | Stop-Process -Force -ErrorAction SilentlyContinue
-    Start-Sleep -Milliseconds 1200
-    if ($desktopExe -and (Test-Path -LiteralPath $desktopExe)) {
-      Start-Process -FilePath $desktopExe | Out-Null
-      Append-Log "Restarted OpenCode Desktop ($desktopExe)."
+    $copied = 0
+    foreach ($rel in $allFiles) {
+      $s = Join-Path $srcDir $rel
+      $d = Join-Path $targetDir $rel
+      $parent = Split-Path -Parent $d
+      if (-not (Test-Path -LiteralPath $parent)) { New-Item -ItemType Directory -Path $parent -Force | Out-Null }
+      Copy-Item -LiteralPath $s -Destination $d -Force
+      if ((Get-Item -LiteralPath $d).Length -ne (Get-Item -LiteralPath $s).Length) {
+        throw "Verification mismatch copying $rel"
+      }
+      $copied++
+      $controls.InstallProgress.Value = 20 + [int](($copied / $allFiles.Count) * 40)
+      Pump-UI
+    }
+    Set-StepState 1 "done"
+    Append-Log "Copied $($allFiles.Count) files to: $targetDir"
+
+    # Step 2: Clean legacy + unblock
+    Set-StepState 2 "active"
+    $controls.TxtProgressStep.Text = "Cleaning legacy files & unblocking..."
+    $controls.InstallProgress.Value = 70
+    Pump-UI
+
+    $staleLegacy = Join-Path $targetDir "gui-experimental.cjs"
+    if (Test-Path -LiteralPath $staleLegacy) {
+      Remove-Item -LiteralPath $staleLegacy -Force -ErrorAction SilentlyContinue
+      Append-Log "Removed legacy Electron bundle: gui-experimental.cjs"
+    }
+    foreach ($rel in $allFiles) {
+      try { Unblock-File -LiteralPath (Join-Path $targetDir $rel) -ErrorAction SilentlyContinue } catch { }
+    }
+    Set-StepState 2 "done"
+    $controls.InstallProgress.Value = 82
+    Pump-UI
+
+    # Step 3: Restart if requested
+    Set-StepState 3 "active"
+    $running = Get-Process -Name "opencode-desktop", "OpenCode", "opencode-cli" -ErrorAction SilentlyContinue
+    $desktopExe = Find-OpenCodeDesktopExe
+    if ($running -and $controls.ChkAutoRestart.IsChecked) {
+      $controls.TxtProgressStep.Text = "Restarting OpenCode Desktop..."
+      Pump-UI
+      Append-Log "Stopping running OpenCode processes..."
+      $running | Stop-Process -Force -ErrorAction SilentlyContinue
+      Start-Sleep -Milliseconds 1200
+      if ($desktopExe -and (Test-Path -LiteralPath $desktopExe)) {
+        Start-Process -FilePath $desktopExe | Out-Null
+        Append-Log "Restarted OpenCode Desktop ($desktopExe)."
+      } else {
+        Append-Log "Stopped OpenCode processes. Launch OpenCode to activate."
+      }
+    } elseif ($running) {
+      Append-Log "NOTE: Quit OpenCode Desktop completely from System Tray and reopen it."
     } else {
-      Append-Log "Stopped OpenCode processes. Launch OpenCode again to see Settings -> Custom Providers."
+      Append-Log "Launch OpenCode Desktop to activate the plugin."
     }
-  } elseif ($running) {
-    Append-Log "NOTE: Quit OpenCode Desktop completely from System Tray and reopen it to activate."
-  } else {
-    Append-Log "Done! Open OpenCode Desktop -> Settings -> Custom Providers."
+
+    Set-StepState 3 "done"
+    $controls.InstallProgress.Value = 100
+    $controls.TxtProgressStep.Text = "Installed! Approve prompt in OpenCode"
+    Append-Log "DONE: Approve 'Enable plugin Custom Providers?' (server-write), then open Settings -> Custom Providers."
+    Refresh-Environment
+    Set-StepState 1 "done"
+    Set-StepState 2 "done"
+    Set-StepState 3 "done"
+  } finally {
+    $controls.BtnInstallPlugin.IsEnabled = $true
   }
-  Refresh-Environment
 }
 
 function Invoke-PluginUninstallGui {
@@ -907,6 +1622,11 @@ function Invoke-PluginUninstallGui {
   } else {
     Append-Log "Plugin is not installed at: $targetDir"
   }
+  $controls.InstallProgress.Value = 0
+  $controls.TxtProgressStep.Text = "Uninstalled"
+  Set-StepState 1 "pending"
+  Set-StepState 2 "pending"
+  Set-StepState 3 "pending"
   Refresh-Environment
 }
 
@@ -929,7 +1649,7 @@ function Get-UltraTargetFromUI {
 
 # Wire Events
 $controls.BtnRefreshEnv.Add_Click({ Refresh-Environment })
-$controls.BtnJumpToDirectSetup.Add_Click({ $controls.MainTabs.SelectedIndex = 1 })
+$controls.BtnJumpToDirectSetup.Add_Click({ Select-NavTab "Setup" })
 
 $controls.BtnBrowseConfig.Add_Click({
   $dlg = New-Object System.Windows.Forms.FolderBrowserDialog
@@ -951,6 +1671,7 @@ $controls.BtnInstallPlugin.Add_Click({
   try {
     Invoke-PluginInstallGui
   } catch {
+    $controls.TxtProgressStep.Text = "Install failed"
     Append-Log "ERROR: $($_.Exception.Message)"
     [System.Windows.Forms.MessageBox]::Show($_.Exception.Message, "Install Error", [System.Windows.Forms.MessageBoxButtons]::OK, [System.Windows.Forms.MessageBoxIcon]::Error) | Out-Null
   }
@@ -1115,7 +1836,7 @@ $controls.BtnApplyAllModels.Add_Click({
 $controls.BtnFetchModels.Add_Click({
   $rawUrl = Normalize-BaseUrl $controls.TxtBaseUrl.Text
   if (-not ($rawUrl -match '^https?://')) {
-    $controls.TxtFetchStatus.Foreground = [System.Windows.Media.BrushConverter]::new().ConvertFromString("#FF7B72")
+    Set-Brush $controls.TxtFetchStatus "Foreground" "#FCA5A5"
     $controls.TxtFetchStatus.Text = "Enter a valid Base URL starting with http:// or https://"
     return
   }
@@ -1137,16 +1858,17 @@ $controls.BtnFetchModels.Add_Click({
   $headers = @{ Accept = "application/json" }
   if ($keyVal) {
     $headers["Authorization"] = "Bearer $keyVal"
-    if ($controls.CmbProtocol.SelectedIndex -eq 2) {
+    $selPreset = $ProtocolPresets[$controls.CmbProtocol.SelectedIndex]
+    if ($selPreset -and ($selPreset.Id -eq "anthropic" -or $selPreset.Id -eq "anthropic-compatible")) {
       $headers["x-api-key"] = $keyVal
       $headers["anthropic-version"] = "2023-06-01"
     }
   }
 
-  $controls.TxtFetchStatus.Foreground = [System.Windows.Media.BrushConverter]::new().ConvertFromString("#79C0FF")
+  Set-Brush $controls.TxtFetchStatus "Foreground" "#93C5FD"
   $controls.TxtFetchStatus.Text = "Probing models endpoint..."
   $window.Cursor = [System.Windows.Input.Cursors]::Wait
-  [System.Windows.Forms.Application]::DoEvents()
+  Pump-UI
 
   $lastErr = "Request failed"
   $found = $false
@@ -1192,8 +1914,8 @@ $controls.BtnFetchModels.Add_Click({
           $controls.TxtBaseUrl.Text = $suggestedBase
         }
         Refresh-DirectModelsList
-        $controls.TxtFetchStatus.Foreground = [System.Windows.Media.BrushConverter]::new().ConvertFromString("#3FB950")
-        $controls.TxtFetchStatus.Text = "Connected to $probeUrl - added $added model(s). Select any model or click 'Apply Limits & Efforts to All Models' to customize."
+        Set-Brush $controls.TxtFetchStatus "Foreground" "#4ADE80"
+        $controls.TxtFetchStatus.Text = "Connected to $probeUrl - added $added model(s)."
         $found = $true
         break
       } catch {
@@ -1201,7 +1923,7 @@ $controls.BtnFetchModels.Add_Click({
       }
     }
     if (-not $found) {
-      $controls.TxtFetchStatus.Foreground = [System.Windows.Media.BrushConverter]::new().ConvertFromString("#FF7B72")
+      Set-Brush $controls.TxtFetchStatus "Foreground" "#FCA5A5"
       $controls.TxtFetchStatus.Text = "Fetch failed: $lastErr"
     }
   } finally {
@@ -1296,8 +2018,10 @@ $controls.BtnLoadProvider.Add_Click({
     if ($controls.LstModels.Items.Count -gt 0) {
       $controls.LstModels.SelectedIndex = 0
     }
+    Set-Brush $controls.TxtDirectSaveStatus "Foreground" "#93C5FD"
     $controls.TxtDirectSaveStatus.Text = "Loaded '$selId'."
   } catch {
+    Set-Brush $controls.TxtDirectSaveStatus "Foreground" "#FCA5A5"
     $controls.TxtDirectSaveStatus.Text = "Load failed: $($_.Exception.Message)"
   }
 })
@@ -1318,9 +2042,11 @@ $controls.BtnDeleteProvider.Add_Click({
     if ($changed) {
       Write-OpenCodeConfig $cfgFile $cfg
       Refresh-ExistingProvidersDropdown
+      Set-Brush $controls.TxtDirectSaveStatus "Foreground" "#4ADE80"
       $controls.TxtDirectSaveStatus.Text = "Deleted '$selId' from config."
     }
   } catch {
+    Set-Brush $controls.TxtDirectSaveStatus "Foreground" "#FCA5A5"
     $controls.TxtDirectSaveStatus.Text = "Delete failed: $($_.Exception.Message)"
   }
 })
@@ -1329,15 +2055,18 @@ $controls.BtnSaveDirectProvider.Add_Click({
   Sync-SelectedModelFromUI
   $provId = Slugify-ProviderId $controls.TxtProvId.Text
   if (-not $provId) {
+    Set-Brush $controls.TxtDirectSaveStatus "Foreground" "#FCA5A5"
     $controls.TxtDirectSaveStatus.Text = "Error: Provider ID is required."
     return
   }
   $baseUrl = Normalize-BaseUrl $controls.TxtBaseUrl.Text
   if (-not ($baseUrl -match '^https?://')) {
+    Set-Brush $controls.TxtDirectSaveStatus "Foreground" "#FCA5A5"
     $controls.TxtDirectSaveStatus.Text = "Error: Base URL must start with http:// or https://"
     return
   }
   if ($script:DirectModels.Count -eq 0) {
+    Set-Brush $controls.TxtDirectSaveStatus "Foreground" "#FCA5A5"
     $controls.TxtDirectSaveStatus.Text = "Error: Add or Fetch at least one model first."
     return
   }
@@ -1407,14 +2136,16 @@ $controls.BtnSaveDirectProvider.Add_Click({
           }
         }
         if ($effs -contains "ultra") {
-          $effSend = if ($m.ultraTarget) { $m.ultraTarget } else { if ($mEffPreset.Id -eq "anthropic" -or $mEffPreset.Id -eq "google") { "max" } else { "xhigh" } }
+          $effSend = if ($m.ultraTarget) { $m.ultraTarget } else { if ($mEffPreset.Id -eq "anthropic" -or $mEffPreset.Id -eq "anthropic-compatible" -or $mEffPreset.Id -eq "google") { "max" } else { "xhigh" } }
           $incArr = [string[]]@("reasoning.encrypted_content")
           $vSettings = switch ($mEffPreset.Id) {
-            "anthropic" { [ordered]@{ thinking = [ordered]@{ type = "adaptive"; display = "summarized" }; effort = $(if ($effSend -eq "ultra") { "max" } else { $effSend }) } }
-            "google"    { [ordered]@{ thinkingConfig = [ordered]@{ includeThoughts = $true; thinkingLevel = $(if ($effSend -eq "ultra") { "high" } else { $effSend }) } } }
-            "openai"    { [ordered]@{ reasoningEffort = $effSend; reasoningSummary = "auto"; include = $incArr } }
+            "anthropic"                   { [ordered]@{ thinking = [ordered]@{ type = "adaptive"; display = "summarized" }; effort = $(if ($effSend -eq "ultra") { "max" } else { $effSend }) } }
+            "anthropic-compatible"        { [ordered]@{ thinking = [ordered]@{ type = "adaptive"; display = "summarized" }; effort = $(if ($effSend -eq "ultra") { "max" } else { $effSend }) } }
+            "google"                      { [ordered]@{ thinkingConfig = [ordered]@{ includeThoughts = $true; thinkingLevel = $(if ($effSend -eq "ultra") { "high" } else { $effSend }) } } }
+            "openai"                      { [ordered]@{ reasoningEffort = $effSend; reasoningSummary = "auto"; include = $incArr } }
+            "openai-responses"            { [ordered]@{ reasoningEffort = $effSend; reasoningSummary = "auto"; include = $incArr } }
             "openai-compatible-responses" { [ordered]@{ reasoningEffort = $effSend; reasoningSummary = "auto"; include = $incArr } }
-            default     { [ordered]@{ reasoningEffort = $effSend } }
+            default                       { [ordered]@{ reasoningEffort = $effSend } }
           }
           $vArr = New-Object System.Collections.ArrayList
           [void]$vArr.Add([ordered]@{ id = "ultra"; settings = $vSettings })
@@ -1458,20 +2189,22 @@ $controls.BtnSaveDirectProvider.Add_Click({
     Write-OpenCodeConfig $cfgFile $cfg
     Refresh-ExistingProvidersDropdown
     $fmtLabel = if ($useV1) { "Legacy V1 (provider)" } else { "V2 (providers)" }
+    Set-Brush $controls.TxtDirectSaveStatus "Foreground" "#4ADE80"
     $controls.TxtDirectSaveStatus.Text = "Saved '$provName' ($($script:DirectModels.Count) models) in $fmtLabel format to $cfgFile"
   } catch {
+    Set-Brush $controls.TxtDirectSaveStatus "Foreground" "#FCA5A5"
     $controls.TxtDirectSaveStatus.Text = "Save error: $($_.Exception.Message)"
   }
 })
 
 # Initial State
 Refresh-Environment
-if ($InitialTab -eq "Setup") {
-  $controls.MainTabs.SelectedIndex = 1
-} else {
-  $controls.MainTabs.SelectedIndex = 0
+switch ($InitialTab) {
+  "Setup"    { Select-NavTab "Setup" }
+  "WhatsNew" { Select-NavTab "WhatsNew" }
+  default    { Select-NavTab "Install" }
 }
-Append-Log "Ready. Click 'Install / Update Plugin' to install into OpenCode."
+Append-Log "Ready. Click 'Install / Update Plugin' to install Custom Providers v$($controls.TxtPluginVerBadge.Text.TrimStart('v'))."
 
 [void]$window.ShowDialog()
 exit 0
