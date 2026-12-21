@@ -427,10 +427,40 @@ module.exports = plugin.defineWindow((ctx) => {
     if (focused && !editor.isEdit) editor.idEditedManually = true;
   });
 
-  edModelFilter.Changed.Connect(() => changed.Fire());
-  edDiscFilter.Changed.Connect(() => changed.Fire());
-  edBoostSearch.Changed.Connect(() => changed.Fire());
-  edSyncFilter.Changed.Connect(() => changed.Fire());
+  const dlgProviderEditors = [
+    edProvName,
+    edProvId,
+    edBaseUrl,
+    edCustomPkg,
+    edApiKey,
+    edEnvVar,
+    edHeaders,
+    edDiscoveryPath,
+    edManualModel,
+    edModelFilter,
+    edDiscFilter,
+    edBatchCtx,
+    edBatchOut,
+    edEditName,
+    edEditModelId,
+    edEditPkg,
+    edEditCtx,
+    edEditOut,
+  ];
+  const dlgBoosterEditors = [edBoostSearch, edBoostProvId, edBoostModelId, edBoostCtx, edBoostOut];
+  const dlgSyncEditors = [edSyncFilter, edSyncCtx, edSyncOut];
+
+  function editorsVersion(list) {
+    return list.map((ed) => ed.Version()).join(":");
+  }
+
+  // Ensure every editor invalidates its memoized dialog immediately on typing
+  // or paste instead of waiting for another control to call changed.Fire().
+  [...dlgProviderEditors.slice(1), ...dlgBoosterEditors, edImportJson, ...dlgSyncEditors].forEach((ed) => {
+    ed.Changed.Connect(() => {
+      if (!syncingProvName) changed.Fire();
+    });
+  });
 
   // ---------------------------------------------------------------------------
   // Server RPC Helpers
@@ -939,7 +969,7 @@ module.exports = plugin.defineWindow((ctx) => {
       editor.error = "";
     },
     render: (view) => {
-      const ver = `${changed.Version()}:${edModelFilter.Version()}:${edDiscFilter.Version()}:${edProvName.Version()}:${edProvId.Version()}`;
+      const ver = `${changed.Version()}:${editorsVersion(dlgProviderEditors)}`;
       return view.Memo("dlg-provider", ver, () => {
         const protoOptions = PROTOCOL_PRESETS.map((p) => ({ value: p.id, label: p.label }));
         const modelProtoOptions = [
@@ -1751,7 +1781,7 @@ module.exports = plugin.defineWindow((ctx) => {
     title: "Boost Any OpenCode Model",
     size: "x-large",
     render: (view) => {
-      const ver = `${changed.Version()}:${edBoostSearch.Version()}`;
+      const ver = `${changed.Version()}:${editorsVersion(dlgBoosterEditors)}`;
       return view.Memo("dlg-booster", ver, () => {
         const provMap = {};
         for (let i = 0; i < booster.models.length; i++) {
@@ -1987,7 +2017,7 @@ module.exports = plugin.defineWindow((ctx) => {
       importer.error = "";
     },
     render: (view) => {
-      return view.Memo("dlg-import", `${changed.Version()}:${importer.overwrite}:${importer.busy}:${importer.error}`, () =>
+      return view.Memo("dlg-import", `${changed.Version()}:${edImportJson.Version()}:${importer.overwrite}:${importer.busy}:${importer.error}`, () =>
         ui.col({ w: "full", h: "full", gap: 0, fill: "bg-base" }, [
           ui.dialogHeader({
             title: "Import Provider Config (JSON / JSONC)",
@@ -2330,7 +2360,7 @@ module.exports = plugin.defineWindow((ctx) => {
       syncState.notice = "";
     },
     render: (view) => {
-      const ver = `${changed.Version()}:${edSyncFilter.Version()}`;
+      const ver = `${changed.Version()}:${editorsVersion(dlgSyncEditors)}`;
       return view.Memo("dlg-model-sync", ver, () => {
         const rep = getActiveSyncReport();
         const counts = getSyncCountsForProvider(rep);
