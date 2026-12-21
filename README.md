@@ -7,9 +7,9 @@
 **A zero-dependency plugin & modern GUI installer for OpenCode v2.6+ (Rune / Psychoscript) to manage custom AI providers, diff & sync gateway models, and boost model limits and reasoning efforts.**
 
 <p>
-  <a href="#ar"><strong>🇸🇦 العربية</strong></a>
+  <a href="#ar"><strong> العربية</strong></a>
   &nbsp;·&nbsp;
-  <a href="#en"><strong>🇺🇸 English</strong></a>
+  <a href="#en"><strong> English</strong></a>
 </p>
 
 <!-- Project & Compatibility Badges -->
@@ -57,7 +57,7 @@
 
 <a id="ar"></a>
 
-## 🇸🇦 العربية
+## العربية
 
 ### نظرة عامة
 
@@ -162,7 +162,7 @@ bash install.sh --uninstall            # إلغاء تثبيت الإضافة
 
 <a id="en"></a>
 
-## 🇺🇸 English
+## English
 
 ### Overview
 
